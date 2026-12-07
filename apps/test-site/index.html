@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AskNovaX Demo Store</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #111827;
+        --muted: #6b7280;
+        --brand: #4f46e5;
+        --line: #e5e7eb;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        color: var(--ink);
+        background: #f9fafb;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 18px 28px;
+        background: #fff;
+        border-bottom: 1px solid var(--line);
+      }
+      .logo { font-weight: 700; letter-spacing: -0.02em; }
+      .logo span { color: var(--brand); }
+      nav a {
+        color: var(--muted);
+        text-decoration: none;
+        margin-left: 20px;
+        font-size: 14px;
+      }
+      main { max-width: 960px; margin: 0 auto; padding: 56px 24px 96px; }
+      .eyebrow {
+        color: var(--brand);
+        font-size: 13px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+      }
+      h1 {
+        font-size: clamp(32px, 5vw, 48px);
+        line-height: 1.1;
+        letter-spacing: -0.03em;
+        margin: 12px 0 16px;
+        max-width: 640px;
+      }
+      p.lede { color: var(--muted); font-size: 17px; max-width: 560px; line-height: 1.6; }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 16px;
+        margin-top: 40px;
+      }
+      .card {
+        background: #fff;
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 18px;
+      }
+      .card h2 { font-size: 15px; margin: 0 0 6px; }
+      .card p { color: var(--muted); font-size: 14px; margin: 0; line-height: 1.5; }
+      .hint {
+        margin-top: 40px;
+        padding: 16px 18px;
+        border-radius: 12px;
+        background: #eef2ff;
+        color: #3730a3;
+        font-size: 14px;
+        line-height: 1.5;
+      }
+      code {
+        background: #fff;
+        border: 1px solid #c7d2fe;
+        border-radius: 6px;
+        padding: 2px 6px;
+        font-size: 13px;
+      }
+      footer {
+        border-top: 1px solid var(--line);
+        padding: 20px 28px;
+        color: var(--muted);
+        font-size: 13px;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="logo">Ask<span>NovaX</span> Demo Store</div>
+      <nav>
+        <a href="#">Products</a>
+        <a href="#">Shipping</a>
+        <a href="#">Returns</a>
+      </nav>
+    </header>
+
+    <main>
+      <div class="eyebrow">Test website</div>
+      <h1>A tiny storefront to test the embeddable assistant.</h1>
+      <p class="lede">
+        This page loads the AskNovaX widget with a single script tag. Open the chat bubble in the
+        bottom-right corner and send a message to test streaming responses.
+      </p>
+
+      <div class="grid">
+        <div class="card">
+          <h2>Widget integration</h2>
+          <p>One script tag with a widget key. Styles are isolated in a Shadow DOM.</p>
+        </div>
+        <div class="card">
+          <h2>Streaming replies</h2>
+          <p>Tokens arrive over SSE and render as the model produces them.</p>
+        </div>
+        <div class="card">
+          <h2>Tenant checks</h2>
+          <p>The API validates the widget key and this site's origin before answering.</p>
+        </div>
+      </div>
+
+      <div class="hint">
+        Demo widget key: <code>demo-widget-key</code>. The API must be running on
+        <code>http://localhost:3000</code> and <code>LLM_API_KEY</code> must be set for replies.
+      </div>
+    </main>
+
+    <footer>AskNovaX demo page — not a real store.</footer>
+
+    <script
+      src="/widget/loader.js"
+      data-widget-key="demo-widget-key"
+      async
+    ></script>
+  </body>
+</html>
