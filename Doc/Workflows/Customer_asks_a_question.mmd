@@ -1,0 +1,20 @@
+
+sequenceDiagram
+    participant C as Customer
+    participant W as Chat Widget
+    participant B as Backend
+    participant V as pgvector
+    participant L as LLM
+    participant D as PostgreSQL
+
+    C->>W: Ask a question
+    W->>B: Send message + widget ID
+    B->>D: Validate business and domain
+    B->>B: Create / load conversation
+    B->>V: Search relevant knowledge
+    V-->>B: Return relevant chunks
+    B->>L: Send question + retrieved context
+    L-->>B: Generate grounded answer
+    B-->>W: Stream response
+    W-->>C: Display answer
+    B->>D: Save messages and usage

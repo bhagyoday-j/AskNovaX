@@ -1,0 +1,17 @@
+
+flowchart TD
+    A["Customer asks question"] --> B["Backend retrieves knowledge"]
+    B --> C["LLM generates answer"]
+    C --> D{"Reliable answer available?"}
+    D -->|Yes| E["Stream answer to customer"]
+    D -->|No| F["Tell customer AI cannot answer"]
+    F --> G["Offer human support"]
+    G --> H{"Human requested / available?"}
+    H -->|No| I["Save unanswered question"]
+    H -->|Yes| J["Mark conversation as waiting for human"]
+    J --> K["Notify business admin"]
+    K --> L["Admin opens conversation"]
+    L --> M["Admin replies to customer"]
+    M --> N["Customer receives human reply"]
+    N --> O["Admin ends handover"]
+    O --> P["AI resumes if appropriate"]

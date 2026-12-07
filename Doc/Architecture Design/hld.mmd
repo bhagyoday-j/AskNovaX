@@ -1,0 +1,75 @@
+
+flowchart TB
+    subgraph USERS["Users & Interfaces"]
+        VISITOR["Website Visitor"]
+        WEBSITE["Business Website<br/>Embedded Chat Widget"]
+        BADMIN["Business Admin Dashboard"]
+        SUPER["Platform Super Admin Dashboard"]
+    end
+
+    subgraph FRONTEND["Frontend Applications"]
+        WIDGET["Chat Widget / Embed Script"]
+        BUI["Business Dashboard UI"]
+        SUI["Super Admin UI"]
+    end
+
+    subgraph BACKEND["Backend – API Server"]
+        API["API Gateway / Backend"]
+        AUTH["Authentication & Authorization"]
+        TENANT["Business / Tenant Management"]
+        CHAT["Chat & Conversation Service"]
+        KB["Knowledge Base Service"]
+        RETRIEVAL["RAG / Retrieval Service"]
+        HANDOVER["Human Handover Service"]
+        ANALYTICS["Usage & Analytics Service"]
+        PLATFORM["Platform Administration Service"]
+        STREAM["Streaming Response Service"]
+    end
+
+    subgraph AI["AI Processing"]
+        EMBED["Embedding Model"]
+        LLM["LLM Provider"]
+        PROMPT["Prompt & Context Builder"]
+    end
+
+    subgraph STORAGE["Data & File Storage"]
+        DB[("PostgreSQL<br/>Business Data, Users,<br/>Chats, Documents")]
+        VECTOR[("pgvector<br/>Knowledge Embeddings")]
+        CLOUD["Cloudinary<br/>PDFs, Images, Documents"]
+    end
+
+    VISITOR --> WEBSITE
+    WEBSITE --> WIDGET
+    WIDGET --> API
+    BADMIN --> BUI
+    BUI --> API
+    SUPER --> SUI
+    SUI --> API
+
+    API --> AUTH
+    API --> TENANT
+    API --> CHAT
+    API --> KB
+    API --> HANDOVER
+    API --> ANALYTICS
+    API --> PLATFORM
+
+    KB --> CLOUD
+    KB --> EMBED
+    EMBED --> VECTOR
+    KB --> DB
+
+    CHAT --> RETRIEVAL
+    RETRIEVAL --> EMBED
+    RETRIEVAL --> VECTOR
+    RETRIEVAL --> PROMPT
+    PROMPT --> LLM
+    LLM --> STREAM
+    STREAM --> WIDGET
+
+    CHAT --> DB
+    HANDOVER --> DB
+    HANDOVER --> BUI
+    ANALYTICS --> DB
+    PLATFORM --> DB
+    TENANT --> DB

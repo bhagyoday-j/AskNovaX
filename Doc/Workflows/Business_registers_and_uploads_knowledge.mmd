@@ -1,0 +1,13 @@
+
+flowchart TD
+    A["Business registers"] --> B["Backend creates business / tenant"]
+    B --> C["Business admin logs in"]
+    C --> D["Uploads PDF / FAQ / Text"]
+    D --> E["Backend validates file"]
+    E --> F["Upload original file to Cloudinary"]
+    F --> G["Extract document text"]
+    G --> H["Split text into chunks"]
+    H --> I["Embedding Model"]
+    I --> J["Store embeddings in pgvector"]
+    J --> K["Store document metadata in PostgreSQL"]
+    K --> L["Knowledge ready for chatbot"]
