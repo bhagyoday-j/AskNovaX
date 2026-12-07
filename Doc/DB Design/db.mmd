@@ -1,0 +1,128 @@
+erDiagram
+    BUSINESSES ||--o{ BUSINESS_MEMBERS : has
+    USERS ||--o{ BUSINESS_MEMBERS : joins
+    BUSINESSES ||--|| WIDGET_CONFIGS : configures
+    BUSINESSES ||--o{ ALLOWED_DOMAINS : allows
+    BUSINESSES ||--o{ DOCUMENTS : owns
+    DOCUMENTS ||--o{ DOCUMENT_CHUNKS : contains
+    DOCUMENTS ||--o{ INGESTION_JOBS : queues
+    BUSINESSES ||--o{ CONVERSATIONS : receives
+    CONVERSATIONS ||--o{ MESSAGES : contains
+    CONVERSATIONS ||--o{ UNANSWERED_QUESTIONS : records
+    CONVERSATIONS ||--o{ HANDOVER_EVENTS : logs
+    BUSINESSES ||--o{ USAGE_LOGS : bills
+    USERS ||--o{ PLATFORM_AUDIT_LOGS : performs
+
+    BUSINESSES {
+        uuid id PK
+        string name
+        string status
+    }
+
+    USERS {
+        uuid id PK
+        string email
+        string password_hash
+        string platform_role
+    }
+
+    BUSINESS_MEMBERS {
+        uuid business_id FK
+        uuid user_id FK
+        string role
+    }
+
+    WIDGET_CONFIGS {
+        uuid business_id FK
+        string widget_key
+        jsonb appearance
+        string greeting
+        boolean handover_enabled
+    }
+
+    ALLOWED_DOMAINS {
+        uuid id PK
+        uuid business_id FK
+        string domain
+    }
+
+    DOCUMENTS {
+        uuid id PK
+        uuid business_id FK
+        string type
+        string title
+        string file_url
+        string status
+        string error
+    }
+
+    DOCUMENT_CHUNKS {
+        uuid id PK
+        uuid business_id FK
+        uuid document_id FK
+        text content
+        vector embedding
+        jsonb metadata
+    }
+
+    INGESTION_JOBS {
+        uuid id PK
+        uuid document_id FK
+        string status
+        int attempts
+        string error
+    }
+
+    CONVERSATIONS {
+        uuid id PK
+        uuid business_id FK
+        string visitor_id
+        string status
+        uuid assigned_user_id FK
+    }
+
+    MESSAGES {
+        uuid id PK
+        uuid conversation_id FK
+        uuid business_id FK
+        string role
+        text content
+        jsonb citations
+        int tokens
+        int latency_ms
+    }
+
+    UNANSWERED_QUESTIONS {
+        uuid id PK
+        uuid business_id FK
+        uuid conversation_id FK
+        text question
+        timestamp created_at
+    }
+
+    HANDOVER_EVENTS {
+        uuid id PK
+        uuid conversation_id FK
+        uuid business_id FK
+        uuid actor_user_id FK
+        string event
+        timestamp created_at
+    }
+
+    USAGE_LOGS {
+        uuid id PK
+        uuid business_id FK
+        string type
+        int tokens
+        numeric cost
+        timestamp created_at
+    }
+
+    PLATFORM_AUDIT_LOGS {
+        uuid id PK
+        uuid actor_user_id FK
+        uuid business_id FK
+        string action
+        jsonb metadata
+        timestamp created_at
+    }

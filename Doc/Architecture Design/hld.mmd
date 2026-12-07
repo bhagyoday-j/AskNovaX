@@ -1,75 +1,95 @@
+%% Color key: blue = interfaces, orange = API edge, purple = backend services,
+%% teal = AI processing, green = async/data, gray = operations.
 
 flowchart TB
-    subgraph USERS["Users & Interfaces"]
-        VISITOR["Website Visitor"]
-        WEBSITE["Business Website<br/>Embedded Chat Widget"]
-        BADMIN["Business Admin Dashboard"]
-        SUPER["Platform Super Admin Dashboard"]
-    end
+    VISITOR["Website Visitor"]
+    BADMIN["Business Admin"]
+    SUPER["Platform Super Admin"]
 
-    subgraph FRONTEND["Frontend Applications"]
-        WIDGET["Chat Widget / Embed Script"]
-        BUI["Business Dashboard UI"]
-        SUI["Super Admin UI"]
-    end
+    SITE["Business Website"]
+    WIDGET["Chat Widget<br/>loader + React + Shadow DOM"]
+    BUI["Business Dashboard (Next.js)"]
+    SUI["Super Admin Dashboard (Next.js)"]
 
-    subgraph BACKEND["Backend – API Server"]
-        API["API Gateway / Backend"]
-        AUTH["Authentication & Authorization"]
-        TENANT["Business / Tenant Management"]
-        CHAT["Chat & Conversation Service"]
-        KB["Knowledge Base Service"]
-        RETRIEVAL["RAG / Retrieval Service"]
-        HANDOVER["Human Handover Service"]
-        ANALYTICS["Usage & Analytics Service"]
-        PLATFORM["Platform Administration Service"]
-        STREAM["Streaming Response Service"]
-    end
+    API["Backend API (Express)<br/>widget: key · origin · rate limit<br/>admin: JWT · RBAC"]
+    REALTIME["Realtime Gateway (SSE)"]
 
-    subgraph AI["AI Processing"]
-        EMBED["Embedding Model"]
-        LLM["LLM Provider"]
-        PROMPT["Prompt & Context Builder"]
-    end
+    AUTH["Auth &amp; RBAC"]
+    TENANT["Tenant &amp; Widget Config"]
+    KB["Knowledge Base"]
+    CHAT["Chat Orchestration"]
+    HANDOVER["Human Handover"]
+    ANALYTICS["Usage &amp; Analytics"]
+    PLATFORM["Platform Admin"]
 
-    subgraph STORAGE["Data & File Storage"]
-        DB[("PostgreSQL<br/>Business Data, Users,<br/>Chats, Documents")]
-        VECTOR[("pgvector<br/>Knowledge Embeddings")]
-        CLOUD["Cloudinary<br/>PDFs, Images, Documents"]
-    end
+    RETRIEVAL["RAG Retrieval"]
+    GUARD["Guardrails &amp; Prompt Builder"]
+    EMBED["Embedding Model"]
+    LLM["LLM Provider"]
 
-    VISITOR --> WEBSITE
-    WEBSITE --> WIDGET
-    WIDGET --> API
+    JOBS["Ingestion Queue<br/>(PostgreSQL jobs)"]
+    WORKER["Document Worker"]
+
+    DB[("PostgreSQL<br/>+ pgvector")]
+    CLOUD["Cloudinary"]
+    OBS["Logs · Errors · Health"]
+
+    VISITOR --> SITE
+    SITE --> WIDGET
     BADMIN --> BUI
-    BUI --> API
     SUPER --> SUI
+    WIDGET <-->|"REST + SSE"| API
+    BUI <-->|"REST + SSE"| API
     SUI --> API
 
     API --> AUTH
     API --> TENANT
-    API --> CHAT
     API --> KB
+    API --> CHAT
     API --> HANDOVER
     API --> ANALYTICS
     API --> PLATFORM
 
-    KB --> CLOUD
-    KB --> EMBED
-    EMBED --> VECTOR
+    AUTH --> DB
+    TENANT --> DB
     KB --> DB
+    KB --> CLOUD
+    KB --> JOBS
+    JOBS --> WORKER
+    WORKER --> CLOUD
+    WORKER --> EMBED
+    WORKER --> DB
+    EMBED --> DB
 
     CHAT --> RETRIEVAL
-    RETRIEVAL --> EMBED
-    RETRIEVAL --> VECTOR
-    RETRIEVAL --> PROMPT
-    PROMPT --> LLM
-    LLM --> STREAM
-    STREAM --> WIDGET
-
+    CHAT --> HANDOVER
     CHAT --> DB
+    RETRIEVAL --> EMBED
+    RETRIEVAL --> DB
+    RETRIEVAL --> GUARD
+    GUARD --> LLM
+    CHAT <-->|"prompt + answer"| LLM
+
+    CHAT --> REALTIME
+    HANDOVER --> REALTIME
+    REALTIME --> WIDGET
+    REALTIME --> BUI
+
     HANDOVER --> DB
-    HANDOVER --> BUI
     ANALYTICS --> DB
     PLATFORM --> DB
-    TENANT --> DB
+    PLATFORM --> OBS
+
+    classDef client fill:#e8f0fe,stroke:#4a6fa5,color:#1a2b49
+    classDef api fill:#fff1e0,stroke:#b06a1f,color:#3d2408
+    classDef service fill:#f0e9fb,stroke:#6b4fa0,color:#2a1b45
+    classDef ai fill:#e3f6f1,stroke:#2f7d6b,color:#123a31
+    classDef data fill:#e6f4e6,stroke:#3f7a3f,color:#173017
+    classDef ops fill:#eeeeee,stroke:#666666,color:#222222
+
+    class VISITOR,BADMIN,SUPER,SITE,WIDGET,BUI,SUI client
+    class API,REALTIME api
+    class AUTH,TENANT,KB,CHAT,HANDOVER,ANALYTICS,PLATFORM service
+    class RETRIEVAL,GUARD,EMBED,LLM ai
+    class JOBS,WORKER,DB,CLOUD data
+    class OBS ops

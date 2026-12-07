@@ -1,20 +1,29 @@
-
 sequenceDiagram
-    participant C as Customer
+    autonumber
+    participant C as Visitor
     participant W as Chat Widget
-    participant B as Backend
+    participant API as Backend API
+    participant DB as PostgreSQL
+    participant E as Embedding Model
     participant V as pgvector
     participant L as LLM
-    participant D as PostgreSQL
 
-    C->>W: Ask a question
-    W->>B: Send message + widget ID
-    B->>D: Validate business and domain
-    B->>B: Create / load conversation
-    B->>V: Search relevant knowledge
-    V-->>B: Return relevant chunks
-    B->>L: Send question + retrieved context
-    L-->>B: Generate grounded answer
-    B-->>W: Stream response
-    W-->>C: Display answer
-    B->>D: Save messages and usage
+    C->>W: Types a question
+    W->>API: POST /api/widget/messages<br/>(widget key, conversation ID, message)
+    API->>API: Verify key, Origin allowlist,<br/>tenant status, rate limit
+    API->>DB: Load widget config and conversation<br/>(business_id scoped)
+    API->>API: Sanitize and cap input length
+    API->>E: Embed question
+    E-->>API: Query vector
+    API->>V: Top-k chunks WHERE business_id
+    V-->>API: Chunks with source metadata
+    alt Relevant context found
+        API->>L: System rules + delimited context + question
+        L-->>API: Streamed answer tokens
+        API-->>W: SSE tokens, then citations
+        API->>DB: Save answer, sources, tokens, latency
+    else Below relevance threshold
+        API-->>W: "I don't have that information"<br/>and a human-support option
+        API->>DB: Record question in unanswered_questions
+    end
+    W-->>C: Render answer and source links

@@ -1,0 +1,18 @@
+flowchart TD
+    A["AI cannot answer confidently"] --> B["Reply: not enough information<br/>and offer human support"]
+    X["Visitor clicks Talk to human"] --> F
+    B --> F{"Handover enabled?"}
+    F -->|No| G["Show contact option or offline message"]
+    G --> R["Log unanswered question"]
+    F -->|Yes| H["Conversation: waiting_for_human<br/>AI paused"]
+    H --> I["SSE event + badge in admin dashboard"]
+    I --> J{"Admin available?"}
+    J -->|No| K["Stay queued; visitor sees wait notice"]
+    K --> J
+    J -->|Yes| L["Admin claims conversation<br/>status: human_active"]
+    L --> M["Admin reads history and replies"]
+    M --> N["Message saved and pushed<br/>to widget via SSE"]
+    N --> O{"Resolved?"}
+    O -->|No| M
+    O -->|Yes| P["Admin ends handover<br/>ai_active or closed"]
+    P --> Q["AI resumes with conversation context"]
