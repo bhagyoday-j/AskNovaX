@@ -7,6 +7,7 @@ export class LlmError extends Error {
     this.status = status;
     this.code = code;
     this.userMessage = userMessage;
+    this.expose = false;
   }
 }
 
@@ -22,12 +23,14 @@ function abortError() {
   return new LlmError('LLM stream aborted by the client.', {
     status: 499,
     code: 'LLM_ABORTED',
+    userMessage: 'The answer was interrupted. Please try again.',
   });
 }
 
 /**
  * Streams a chat completion from an OpenAI-compatible provider.
- * Calls onToken(text) for each content delta.
+ * Calls onToken(text) for each content delta and resolves with token usage
+ * when the provider reports it.
  */
 export async function streamChat({ messages, onToken, signal }) {
   if (!config.llm.apiKey) {
@@ -43,6 +46,14 @@ export async function streamChat({ messages, onToken, signal }) {
     ? AbortSignal.any([signal, timeoutSignal])
     : timeoutSignal;
 
+  const body = {
+    model: config.llm.model,
+    messages,
+    stream: true,
+    temperature: 0.2,
+  };
+  if (config.llm.requestUsage) body.stream_options = { include_usage: true };
+
   let response;
   try {
     response = await fetch(`${config.llm.baseUrl}/chat/completions`, {
@@ -51,12 +62,7 @@ export async function streamChat({ messages, onToken, signal }) {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${config.llm.apiKey}`,
       },
-      body: JSON.stringify({
-        model: config.llm.model,
-        messages,
-        stream: true,
-        temperature: 0.2,
-      }),
+      body: JSON.stringify(body),
       signal: requestSignal,
     });
   } catch (error) {
@@ -71,10 +77,10 @@ export async function streamChat({ messages, onToken, signal }) {
 
   if (!response.ok) {
     const detail = (await response.text().catch(() => '')).slice(0, 300);
-    const status = response.status === 429 ? 429 : 502;
+    const status = response.status === 429 ? 429 : response.status === 401 ? 502 : 502;
     throw new LlmError(`LLM provider returned ${response.status}: ${detail}`, {
       status,
-      code: 'LLM_PROVIDER_ERROR',
+      code: response.status === 401 ? 'LLM_UNAUTHORIZED' : 'LLM_PROVIDER_ERROR',
       userMessage:
         response.status === 429
           ? 'The assistant is busy right now. Please try again shortly.'
@@ -92,9 +98,11 @@ export async function streamChat({ messages, onToken, signal }) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let usage = null;
+  let finished = false;
 
   try {
-    while (true) {
+    while (!finished) {
       const { done, value } = await reader.read();
       if (done) break;
 
@@ -108,13 +116,24 @@ export async function streamChat({ messages, onToken, signal }) {
         if (!line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
         if (!data) continue;
-        if (data === '[DONE]') return;
+        if (data === '[DONE]') {
+          finished = true;
+          break;
+        }
 
         let parsed;
         try {
           parsed = JSON.parse(data);
         } catch {
           continue;
+        }
+
+        if (parsed.usage && typeof parsed.usage === 'object') {
+          usage = {
+            promptTokens: Number(parsed.usage.prompt_tokens) || 0,
+            completionTokens: Number(parsed.usage.completion_tokens) || 0,
+            totalTokens: Number(parsed.usage.total_tokens) || 0,
+          };
         }
 
         const delta = parsed.choices?.[0]?.delta?.content;
@@ -131,6 +150,9 @@ export async function streamChat({ messages, onToken, signal }) {
       userMessage: 'The assistant connection dropped. Please try again.',
     });
   } finally {
+    if (finished) reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+
+  return { usage };
 }

@@ -21,7 +21,12 @@ const CONTOSO_WIDGET_KEY = 'contoso-widget-key';
 const CONTOSO_ADMIN_ID = '00000000-0000-4000-8000-000000000012';
 const CONTOSO_ADMIN_EMAIL = 'admin@contoso.test';
 
+const SUPER_ADMIN_ID = '00000000-0000-4000-8000-000000000021';
+const SUPER_ADMIN_EMAIL = process.env.SEED_SUPER_ADMIN_EMAIL || 'super@asknovax.test';
+
 const SEED_ADMIN_PASSWORD = process.env.SEED_ADMIN_PASSWORD || 'demo1234';
+const SEED_SUPER_ADMIN_PASSWORD =
+  process.env.SEED_SUPER_ADMIN_PASSWORD || SEED_ADMIN_PASSWORD;
 const scrypt = promisify(scryptCallback);
 
 // Matches the password format used by apps/api/src/utils/auth.js.
@@ -38,6 +43,18 @@ async function upsertAdmin(client, { id, email, passwordHash }) {
      ON CONFLICT (id) DO UPDATE
      SET email = EXCLUDED.email,
          password_hash = EXCLUDED.password_hash`,
+    [id, email, passwordHash]
+  );
+}
+
+async function upsertSuperAdmin(client, { id, email, passwordHash }) {
+  await client.query(
+    `INSERT INTO users (id, email, password_hash, platform_role, name)
+     VALUES ($1, $2, $3, 'super_admin', 'Platform Admin')
+     ON CONFLICT (id) DO UPDATE
+     SET email = EXCLUDED.email,
+         password_hash = EXCLUDED.password_hash,
+         platform_role = 'super_admin'`,
     [id, email, passwordHash]
   );
 }
@@ -114,10 +131,20 @@ async function seed() {
     });
     await upsertMembership(client, CONTOSO_ID, CONTOSO_ADMIN_ID);
 
+    await upsertSuperAdmin(client, {
+      id: SUPER_ADMIN_ID,
+      email: SUPER_ADMIN_EMAIL,
+      passwordHash: await hashPassword(SEED_SUPER_ADMIN_PASSWORD),
+    });
+
     await client.query('COMMIT');
     console.log(`Seeded business ${BUSINESS_ID} with widget key "${WIDGET_KEY}".`);
     console.log(`Seeded business ${CONTOSO_ID} with widget key "${CONTOSO_WIDGET_KEY}".`);
     console.log(`Business admins: ${DEMO_ADMIN_EMAIL}, ${CONTOSO_ADMIN_EMAIL} (password from SEED_ADMIN_PASSWORD).`);
+    console.log(`Super admin: ${SUPER_ADMIN_EMAIL} (password from SEED_SUPER_ADMIN_PASSWORD).`);
+    if (process.env.NODE_ENV === 'production') {
+      console.log('WARNING: change seeded passwords before exposing this deployment.');
+    }
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;

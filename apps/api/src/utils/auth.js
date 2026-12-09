@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import { config } from '../config.js';
 
 const scrypt = promisify(scryptCallback);
+const SCOPES = new Set(['business', 'platform']);
 
 function base64url(value) {
   return Buffer.from(value).toString('base64url');
@@ -12,14 +13,25 @@ function sign(data) {
   return createHmac('sha256', config.auth.secret).update(data).digest('base64url');
 }
 
+/** Returns a human readable problem with a password, or null when it is acceptable. */
+export function passwordProblem(password) {
+  if (typeof password !== 'string') return 'Password is required.';
+  if (password.length < 8) return 'Password must be at least 8 characters.';
+  if (password.length > 200) return 'Password must be 200 characters or fewer.';
+  if (!/[a-zA-Z]/.test(password) || !/[0-9]/.test(password)) {
+    return 'Password must contain at least one letter and one number.';
+  }
+  return null;
+}
+
 /**
  * Hashes a password as `scrypt$salt$hash`. Kept dependency-free for the
  * single-server setup; packages/database/seed.js writes the same format.
  */
 export async function hashPassword(password) {
-  if (typeof password !== 'string' || password.length < 8) {
-    throw new Error('Password must be at least 8 characters.');
-  }
+  const problem = passwordProblem(password);
+  if (problem) throw new Error(problem);
+
   const salt = randomBytes(16).toString('hex');
   const key = await scrypt(password, salt, 64);
   return `scrypt$${salt}$${key.toString('hex')}`;
@@ -40,14 +52,23 @@ export async function verifyPassword(password, stored) {
   return expected.length === key.length && timingSafeEqual(expected, key);
 }
 
-/** Issues a signed, expiring access token for a business admin. */
-export function signAccessToken({ userId, businessId }) {
+/**
+ * Issues a signed, expiring access token.
+ * Business tokens carry the business id; platform tokens must not.
+ */
+export function signAccessToken({ userId, businessId = null, scope = 'business' }) {
+  if (!SCOPES.has(scope)) throw new Error(`Unknown token scope: ${scope}`);
+  if (scope === 'business' && typeof businessId !== 'string') {
+    throw new Error('Business tokens require a business id.');
+  }
+
   const now = Date.now();
   const header = base64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const payload = base64url(
     JSON.stringify({
       sub: userId,
-      bid: businessId,
+      bid: scope === 'business' ? businessId : null,
+      scp: scope,
       iat: Math.floor(now / 1000),
       exp: Math.floor((now + config.auth.tokenTtlMs) / 1000),
     })
@@ -58,7 +79,7 @@ export function signAccessToken({ userId, businessId }) {
 
 /** Returns the token payload, or null when malformed, forged or expired. */
 export function verifyAccessToken(token) {
-  if (typeof token !== 'string') return null;
+  if (typeof token !== 'string' || token.length === 0 || token.length > 4096) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
 
@@ -76,11 +97,25 @@ export function verifyAccessToken(token) {
     return null;
   }
 
-  if (!payload || typeof payload.sub !== 'string' || typeof payload.bid !== 'string') {
-    return null;
-  }
+  if (!payload || typeof payload.sub !== 'string') return null;
+
+  // Tokens issued before scopes existed are business tokens.
+  const scope = payload.scp === undefined ? 'business' : payload.scp;
+  if (!SCOPES.has(scope)) return null;
+  if (scope === 'business' && typeof payload.bid !== 'string') return null;
+
   if (typeof payload.exp !== 'number' || payload.exp * 1000 <= Date.now()) {
     return null;
   }
-  return payload;
+  if (typeof payload.iat === 'number' && payload.iat * 1000 > Date.now() + 60_000) {
+    return null;
+  }
+
+  return { ...payload, scp: scope };
+}
+
+/** Reads a bearer token from the Authorization header. */
+export function bearerToken(req) {
+  const header = req.get('authorization') || '';
+  return header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
 }

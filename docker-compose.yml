@@ -17,5 +17,49 @@ services:
       timeout: 5s
       retries: 10
 
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    container_name: asknovax-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3000"
+      # Inside the compose network the bundled database is always reachable at db:5432.
+      DATABASE_URL: postgres://postgres:postgres@db:5432/asknovax
+      PUBLIC_API_BASE: ${PUBLIC_API_BASE:-http://localhost:3000}
+      DASHBOARD_URL: ${DASHBOARD_URL:-http://localhost:3001}
+      EMBEDDING_CACHE_DIR: /app/.cache/transformers
+    ports:
+      - "3000:3000"
+    volumes:
+      - asknovax_models:/app/.cache/transformers
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/dashboard/Dockerfile
+      args:
+        # Baked into the Next rewrites; the browser calls the dashboard origin.
+        API_BASE_URL: http://api:3000
+    container_name: asknovax-web
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      API_BASE_URL: http://api:3000
+    ports:
+      - "3001:3001"
+    depends_on:
+      api:
+        condition: service_healthy
+
 volumes:
   asknovax_pgdata:
+  asknovax_models:

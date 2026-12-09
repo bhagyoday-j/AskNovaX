@@ -5,8 +5,22 @@ import { config } from '../config.js';
 import { query } from '../db.js';
 import { requireBusinessAdmin } from '../middleware/adminAuth.js';
 import { rateLimit } from '../middleware/rateLimit.js';
+import { businessAnalytics } from '../services/analytics.js';
 import { normalizeText } from '../services/chunking.js';
 import { isCloudinaryConfigured, uploadPdf } from '../services/cloudinary.js';
+import {
+  addHumanMessage,
+  CONVERSATION_STATUSES,
+  getConversation,
+  getDashboardStats,
+  listConversations,
+  markConversationRead,
+  releaseConversation,
+  reopenConversation,
+  resolveConversation,
+  takeoverConversation,
+} from '../services/conversations.js';
+import { publish, replay, subscribe } from '../services/events.js';
 import {
   countUnansweredQuestions,
   createKnowledgeDocument,
@@ -16,7 +30,14 @@ import {
   requeueKnowledgeDocument,
 } from '../services/knowledge.js';
 import { extractPdfText } from '../services/pdf.js';
+import {
+  addAllowedDomain,
+  getWidgetSettings,
+  removeAllowedDomain,
+  updateWidgetSettings,
+} from '../services/settings.js';
 import { signAccessToken, verifyPassword } from '../utils/auth.js';
+import { openSse, sendSse, sendSseRaw, sseHeartbeat } from '../utils/sse.js';
 
 const router = Router();
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -28,17 +49,28 @@ const LIMITS = {
   text: 200000,
   pdfText: 500000,
   minContent: 20,
+  humanMessage: 4000,
+  search: 200,
 };
 
 const loginLimiter = rateLimit({
-  max: 10,
-  windowMs: 15 * 60 * 1000,
+  max: config.rateLimit.loginMax,
+  windowMs: config.rateLimit.loginWindowMs,
   key: (req) => req.ip,
+  message: 'Too many sign-in attempts. Please wait and try again.',
+  skipSuccessful: true,
+});
+
+const adminLimiter = rateLimit({
+  max: config.rateLimit.adminMax,
+  windowMs: config.rateLimit.adminWindowMs,
+  key: (req) => req.ip,
+  message: 'Too many requests. Please slow down.',
 });
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: config.uploads.maxBytes, files: 1 },
+  limits: { fileSize: config.uploads.maxBytes, files: 1, fields: 10 },
 });
 
 function fail(res, status, error) {
@@ -52,6 +84,17 @@ function cleanString(value, max) {
 
 function isUuid(value) {
   return typeof value === 'string' && UUID_RE.test(value);
+}
+
+function positiveInt(value, fallback, max) {
+  const parsed = Number.parseInt(String(value ?? ''), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return fallback;
+  return Math.min(parsed, max);
+}
+
+function installSnippet(req, widgetKey) {
+  const base = config.publicApiBase || `${req.protocol}://${req.get('host')}`;
+  return `<script src="${base}/widget/loader.js" data-widget-key="${widgetKey}" async></script>`;
 }
 
 function pdfUpload(req, res, next) {
@@ -68,7 +111,7 @@ function pdfUpload(req, res, next) {
 
 router.post('/login', loginLimiter, async (req, res, next) => {
   try {
-    const email = cleanString(req.body?.email, 320);
+    const email = cleanString(req.body?.email, 320).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (!email || !password) {
@@ -79,12 +122,12 @@ router.post('/login', loginLimiter, async (req, res, next) => {
     }
 
     const { rows } = await query(
-      `SELECT u.id, u.email, u.password_hash,
-              b.id AS business_id, b.name AS business_name, b.status
+      `SELECT u.id, u.email, u.name, u.password_hash, u.status AS user_status,
+              b.id AS business_id, b.name AS business_name, b.status AS business_status
          FROM users u
          JOIN business_members bm ON bm.user_id = u.id
          JOIN businesses b ON b.id = bm.business_id
-        WHERE lower(u.email) = lower($1)
+        WHERE lower(u.email) = $1
         ORDER BY bm.created_at
         LIMIT 1`,
       [email]
@@ -95,16 +138,24 @@ router.post('/login', loginLimiter, async (req, res, next) => {
     if (!valid) {
       return fail(res, 401, 'Invalid email or password.');
     }
-    if (user.status !== 'active') {
-      return fail(res, 403, 'This business is suspended.');
+    if (user.user_status !== 'active') {
+      return fail(res, 403, 'This account has been disabled.');
     }
+    if (user.business_status === 'suspended') {
+      return fail(res, 403, 'This business is suspended. Contact platform support.');
+    }
+    if (user.business_status === 'inactive') {
+      return fail(res, 403, 'This business workspace is inactive.');
+    }
+
+    await query('UPDATE users SET last_login_at = now() WHERE id = $1', [user.id]);
 
     const token = signAccessToken({ userId: user.id, businessId: user.business_id });
     return res.json({
       token,
       tokenType: 'Bearer',
       expiresIn: Math.floor(config.auth.tokenTtlMs / 1000),
-      user: { id: user.id, email: user.email },
+      user: { id: user.id, email: user.email, name: user.name },
       business: { id: user.business_id, name: user.business_name },
     });
   } catch (error) {
@@ -112,30 +163,255 @@ router.post('/login', loginLimiter, async (req, res, next) => {
   }
 });
 
+router.post('/logout', (req, res) => res.status(204).end());
+
+router.use(adminLimiter);
 router.use(requireBusinessAdmin);
 
 router.get('/me', async (req, res, next) => {
   try {
-    const counts = await query(
-      `SELECT
-         (SELECT count(*)::int FROM documents WHERE business_id = $1) AS documents,
-         (SELECT count(*)::int FROM documents WHERE business_id = $1 AND status = 'ready') AS ready_documents,
-         (SELECT count(*)::int FROM document_chunks WHERE business_id = $1) AS chunks`,
-      [req.admin.businessId]
-    );
+    const [counts, settings] = await Promise.all([
+      query(
+        `SELECT
+           (SELECT count(*)::int FROM documents WHERE business_id = $1) AS documents,
+           (SELECT count(*)::int FROM documents WHERE business_id = $1 AND status = 'ready') AS ready_documents,
+           (SELECT count(*)::int FROM document_chunks WHERE business_id = $1) AS chunks,
+           (SELECT count(*)::int FROM conversations
+             WHERE business_id = $1 AND status = 'waiting_for_human') AS waiting_for_human`,
+        [req.admin.businessId]
+      ),
+      getWidgetSettings(req.admin.businessId),
+    ]);
 
     return res.json({
-      user: { id: req.admin.userId, email: req.admin.email },
+      user: { id: req.admin.userId, email: req.admin.email, name: req.admin.name },
       business: { id: req.admin.businessId, name: req.admin.businessName },
       counts: {
         ...counts.rows[0],
         unanswered: await countUnansweredQuestions(req.admin.businessId),
+      },
+      widget: {
+        widgetKey: settings.widgetKey,
+        installSnippet: installSnippet(req, settings.widgetKey),
       },
     });
   } catch (error) {
     return next(error);
   }
 });
+
+router.get('/stats', async (req, res, next) => {
+  try {
+    const data = await getDashboardStats(req.admin.businessId);
+    return res.json(data);
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get('/analytics', async (req, res, next) => {
+  try {
+    return res.json(await businessAnalytics(req.admin.businessId));
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get('/conversations', async (req, res, next) => {
+  try {
+    const status = cleanString(req.query.status, 40);
+    const mode = cleanString(req.query.mode, 20);
+    if (status && !CONVERSATION_STATUSES.includes(status)) {
+      return fail(res, 400, 'Unknown conversation status.');
+    }
+    if (mode && !['ai', 'human'].includes(mode)) {
+      return fail(res, 400, 'Unknown handling mode.');
+    }
+
+    const result = await listConversations({
+      businessId: req.admin.businessId,
+      search: cleanString(req.query.q, LIMITS.search),
+      status,
+      mode,
+      page: positiveInt(req.query.page, 1, 100000),
+      pageSize: positiveInt(req.query.pageSize, 20, 50),
+    });
+
+    return res.json(result);
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get('/conversations/:id', async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) return fail(res, 404, 'Conversation not found.');
+
+    const transcript = await getConversation(req.admin.businessId, req.params.id);
+    if (!transcript) return fail(res, 404, 'Conversation not found.');
+    return res.json(transcript);
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post('/conversations/:id/takeover', async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) return fail(res, 404, 'Conversation not found.');
+
+    const conversation = await takeoverConversation({
+      businessId: req.admin.businessId,
+      conversationId: req.params.id,
+      userId: req.admin.userId,
+    });
+    if (!conversation) return fail(res, 404, 'Conversation not found.');
+    return res.json({ status: conversation.status });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post('/conversations/:id/release', async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) return fail(res, 404, 'Conversation not found.');
+
+    const conversation = await releaseConversation({
+      businessId: req.admin.businessId,
+      conversationId: req.params.id,
+      userId: req.admin.userId,
+    });
+    if (!conversation) return fail(res, 404, 'Conversation not found.');
+    return res.json({ status: conversation.status });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post('/conversations/:id/resolve', async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) return fail(res, 404, 'Conversation not found.');
+
+    const conversation = await resolveConversation({
+      businessId: req.admin.businessId,
+      conversationId: req.params.id,
+      userId: req.admin.userId,
+    });
+    if (!conversation) return fail(res, 404, 'Conversation not found.');
+    return res.json({ status: conversation.status });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post('/conversations/:id/reopen', async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) return fail(res, 404, 'Conversation not found.');
+
+    const conversation = await reopenConversation({
+      businessId: req.admin.businessId,
+      conversationId: req.params.id,
+      userId: req.admin.userId,
+    });
+    if (!conversation) return fail(res, 404, 'Conversation not found.');
+    return res.json({ status: conversation.status });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post('/conversations/:id/read', async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) return fail(res, 404, 'Conversation not found.');
+
+    const ok = await markConversationRead(req.admin.businessId, req.params.id);
+    if (!ok) return fail(res, 404, 'Conversation not found.');
+    return res.status(204).end();
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post('/conversations/:id/messages', async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) return fail(res, 404, 'Conversation not found.');
+
+    const content = cleanString(req.body?.content, LIMITS.humanMessage + 1);
+    if (!content) return fail(res, 400, 'Message is required.');
+    if (content.length > LIMITS.humanMessage) {
+      return fail(res, 400, `Message must be ${LIMITS.humanMessage} characters or fewer.`);
+    }
+    const clientMessageId =
+      typeof req.body?.clientMessageId === 'string' && req.body.clientMessageId.length <= 100
+        ? req.body.clientMessageId
+        : null;
+
+    const result = await addHumanMessage({
+      businessId: req.admin.businessId,
+      conversationId: req.params.id,
+      userId: req.admin.userId,
+      content,
+      clientMessageId,
+    });
+
+    if (result.notFound) return fail(res, 404, 'Conversation not found.');
+    return res.status(result.duplicate ? 200 : 201).json({
+      message: result.message,
+      conversationStatus: result.status,
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get('/events', async (req, res, next) => {
+  try {
+    const rawSince = req.query.since ?? req.get('last-event-id');
+    const since = rawSince === undefined || rawSince === '' ? null : Number(rawSince);
+    const businessId = req.admin.businessId;
+
+    openSse(res);
+    sendSse(res, 'ready', {
+      businessId,
+      userId: req.admin.userId,
+      stats: await getDashboardStats(businessId).then((data) => data.stats),
+    });
+
+    // A fresh dashboard connection starts from "now": it already fetches the
+    // latest stats and list. Only reconnects (Last-Event-ID) replay the gap.
+    if (since !== null && Number.isFinite(since)) {
+      for (const item of replay(businessId, since)) {
+        sendSseRaw(res, item.id, item.event, item.data);
+      }
+    }
+
+    const unsubscribe = subscribe(businessId, (item) => {
+      if (item.event === 'shutdown') {
+        res.end();
+        return;
+      }
+      sendSseRaw(res, item.id, item.event, item.data);
+    });
+
+    if (!unsubscribe) {
+      sendSse(res, 'error', { error: 'Too many live connections. Please try again.' });
+      return res.end();
+    }
+
+    const heartbeat = setInterval(() => sseHeartbeat(res), config.security.sseHeartbeatMs);
+    heartbeat.unref();
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+
+    return undefined;
+  } catch (error) {
+    return next(error);
+  }
+});
+
+/* ----------------------------- Knowledge base ----------------------------- */
 
 router.get('/knowledge', async (req, res, next) => {
   try {
@@ -313,15 +589,87 @@ router.post('/knowledge/:id/reindex', async (req, res, next) => {
 
 router.get('/unanswered', async (req, res, next) => {
   try {
-    const { rows } = await query(
-      `SELECT id, conversation_id, question, created_at
-         FROM unanswered_questions
-        WHERE business_id = $1
-        ORDER BY created_at DESC
-        LIMIT 100`,
-      [req.admin.businessId]
-    );
-    return res.json({ questions: rows });
+    const page = positiveInt(req.query.page, 1, 100000);
+    const pageSize = positiveInt(req.query.pageSize, 20, 100);
+    const offset = (page - 1) * pageSize;
+
+    const [rows, total] = await Promise.all([
+      query(
+        `SELECT uq.id, uq.conversation_id, uq.question, uq.created_at,
+                c.visitor_id, c.status AS conversation_status
+           FROM unanswered_questions uq
+           JOIN conversations c ON c.id = uq.conversation_id AND c.business_id = uq.business_id
+          WHERE uq.business_id = $1
+          ORDER BY uq.created_at DESC
+          LIMIT $2 OFFSET $3`,
+        [req.admin.businessId, pageSize, offset]
+      ),
+      query(
+        'SELECT count(*)::int AS total FROM unanswered_questions WHERE business_id = $1',
+        [req.admin.businessId]
+      ),
+    ]);
+
+    return res.json({
+      questions: rows.rows,
+      pagination: {
+        page,
+        pageSize,
+        total: total.rows[0].total,
+        totalPages: Math.max(1, Math.ceil(total.rows[0].total / pageSize)),
+      },
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+/* --------------------------- Widget settings ------------------------------ */
+
+router.get('/settings', async (req, res, next) => {
+  try {
+    const settings = await getWidgetSettings(req.admin.businessId);
+    return res.json({
+      settings,
+      installSnippet: installSnippet(req, settings.widgetKey),
+      apiBase: config.publicApiBase || `${req.protocol}://${req.get('host')}`,
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.put('/settings', async (req, res, next) => {
+  try {
+    const settings = await updateWidgetSettings(req.admin.businessId, req.body ?? {});
+    publish(req.admin.businessId, 'settings.updated', { widgetKey: settings.widgetKey });
+    return res.json({
+      settings,
+      installSnippet: installSnippet(req, settings.widgetKey),
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post('/settings/domains', async (req, res, next) => {
+  try {
+    const domain = await addAllowedDomain(req.admin.businessId, req.body?.domain);
+    const settings = await getWidgetSettings(req.admin.businessId);
+    publish(req.admin.businessId, 'settings.updated', { widgetKey: settings.widgetKey });
+    return res.status(201).json({ domain, settings });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.delete('/settings/domains/:id', async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) return fail(res, 404, 'Domain not found.');
+
+    const removed = await removeAllowedDomain(req.admin.businessId, req.params.id);
+    if (!removed) return fail(res, 404, 'Domain not found.');
+    return res.status(204).end();
   } catch (error) {
     return next(error);
   }

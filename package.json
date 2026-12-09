@@ -8,12 +8,22 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "npm run dev --workspace apps/api",
+    "dev": "node scripts/dev.mjs",
+    "dev:api": "npm run dev --workspace apps/api",
+    "dev:web": "npm run dev --workspace apps/dashboard",
+    "build": "npm run build --workspace apps/dashboard",
     "start": "npm run start --workspace apps/api",
+    "start:web": "npm run start --workspace apps/dashboard",
     "migrate": "npm run migrate --workspace packages/database",
     "seed": "npm run seed --workspace packages/database",
     "verify:day2": "node scripts/verify-day2.mjs",
+    "verify:day3": "node scripts/verify-day3.mjs",
+    "test:browser": "node scripts/browser-check.mjs",
     "db:up": "docker compose up -d db",
-    "db:down": "docker compose down"
+    "up": "docker compose up -d --build",
+    "down": "docker compose down"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.65.2"
   }
 }

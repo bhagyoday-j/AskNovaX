@@ -1,0 +1,11 @@
+{
+  "/(dashboard)/overview/page": "app/(dashboard)/overview/page.js",
+  "/super/(console)/overview/page": "app/super/(console)/overview/page.js",
+  "/super/(console)/businesses/page": "app/super/(console)/businesses/page.js",
+  "/super/(console)/users/page": "app/super/(console)/users/page.js",
+  "/super/(console)/activity/page": "app/super/(console)/activity/page.js",
+  "/(dashboard)/conversations/page": "app/(dashboard)/conversations/page.js",
+  "/(dashboard)/knowledge/page": "app/(dashboard)/knowledge/page.js",
+  "/(dashboard)/analytics/page": "app/(dashboard)/analytics/page.js",
+  "/(dashboard)/settings/page": "app/(dashboard)/settings/page.js"
+}

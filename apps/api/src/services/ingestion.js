@@ -2,11 +2,29 @@ import { config } from '../config.js';
 import { query, withTransaction } from '../db.js';
 import { chunkText, normalizeText } from './chunking.js';
 import { embedTexts } from './embeddings.js';
+import { logger } from './logger.js';
+import { estimateTokens, recordEmbeddingUsage } from './usage.js';
 
 const MIN_TEXT_LENGTH = 20;
 
 function errorMessage(error) {
   return String(error?.message || 'Ingestion failed.').slice(0, 500);
+}
+
+class JobTimeoutError extends Error {
+  constructor() {
+    super('Ingestion job timed out.');
+    this.name = 'JobTimeoutError';
+  }
+}
+
+function withTimeout(promise, timeoutMs) {
+  let timer;
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new JobTimeoutError()), timeoutMs);
+    timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 async function claimJob() {
@@ -94,6 +112,14 @@ async function processDocument(documentId) {
     );
   });
 
+  // Local embeddings are free, but the token volume is still useful analytics.
+  const embeddingTokens = chunks.reduce((total, chunk) => total + estimateTokens(chunk), 0);
+  await recordEmbeddingUsage({
+    businessId: document.business_id,
+    tokens: embeddingTokens,
+    source: 'ingestion',
+  }).catch((error) => logger.warn('Could not record embedding usage', { error }));
+
   return { chunks: chunks.length, businessId: document.business_id };
 }
 
@@ -129,23 +155,31 @@ async function failJob(job, error) {
     );
   }
 
-  console.error(
-    `[ingestion] document ${job.document_id} attempt ${job.attempts} failed: ${message}`
-  );
+  logger.error('Ingestion job failed', {
+    documentId: job.document_id,
+    attempt: job.attempts,
+    retry: canRetry,
+    error: message,
+  });
 }
 
 async function runJob(job) {
   try {
-    const result = await processDocument(job.document_id);
+    const result = await withTimeout(
+      processDocument(job.document_id),
+      config.ingestion.jobTimeoutMs
+    );
     await query(
       `UPDATE ingestion_jobs
           SET status = 'done', error = NULL, updated_at = now()
         WHERE id = $1`,
       [job.id]
     );
-    console.log(
-      `[ingestion] document ${job.document_id} ready (${result.chunks} chunks, business ${result.businessId})`
-    );
+    logger.info('Document indexed', {
+      documentId: job.document_id,
+      chunks: result.chunks,
+      businessId: result.businessId,
+    });
   } catch (error) {
     await failJob(job, error);
   }
@@ -164,7 +198,7 @@ async function tick() {
       await runJob(job);
     }
   } catch (error) {
-    console.error('[ingestion] worker error:', error.message);
+    logger.error('Ingestion worker error', { error });
   } finally {
     busy = false;
   }
@@ -187,6 +221,21 @@ export async function startIngestionWorker() {
   }, config.ingestion.pollMs);
   timer.unref();
 
-  console.log('[ingestion] worker started');
+  logger.info('Ingestion worker started', { pollMs: config.ingestion.pollMs });
   tick();
+}
+
+export function stopIngestionWorker() {
+  if (timer) clearInterval(timer);
+  timer = null;
+}
+
+export async function ingestionQueueDepth() {
+  const { rows } = await query(
+    `SELECT
+       count(*) FILTER (WHERE status = 'queued')::int AS queued,
+       count(*) FILTER (WHERE status = 'processing')::int AS processing
+     FROM ingestion_jobs`
+  );
+  return rows[0];
 }

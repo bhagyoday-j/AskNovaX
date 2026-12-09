@@ -1,158 +1,225 @@
 # AskNovaX
 
-AskNovaX is a multi-tenant AI support widget. A business owner adds knowledge (FAQs, pasted text
-or PDFs), the API chunks it and stores local embeddings in PostgreSQL with pgvector, and website
-visitors get streamed answers grounded only in that business's knowledge, with source citations.
+AskNovaX is a multi-tenant AI customer-support platform. Each business ingests its own knowledge
+(FAQs, pasted text, PDFs), embeds it locally, and answers website visitors from an embeddable
+Shadow-DOM widget. When the AI cannot help — or the visitor asks — the conversation moves to a human
+agent in the same thread, with live updates in both the widget and the admin dashboard.
 
-The API serves the widget assets and a demo website; a separate frontend development server is not
-needed.
+Everything is JavaScript: an Express API backed by PostgreSQL + pgvector, a Next.js (App Router)
+dashboard, and a dependency-free widget.
 
-## What is implemented
+## Features
 
-- Tenant-scoped knowledge base: FAQ, pasted text and PDF ingestion, optional Cloudinary storage.
-- PDF text extraction and content validation, with `pending → processing → ready/failed` status.
-- Paragraph-aware chunking with overlap and local embeddings
-  (`Xenova/all-MiniLM-L6-v2`, 384 dimensions) via `transformers.js` — no embedding API key.
-- pgvector cosine retrieval filtered by `business_id` and a configurable relevance threshold.
-- Grounded chat prompt, streamed SSE answers, inline `[n]` markers and source citations.
-- Unsupported questions return a fixed fallback, are never sent to the LLM when retrieval is
-  empty, and are saved in `unanswered_questions` for the business admin.
-- Widget: source list, mobile full-screen layout, retry/reconnect, Escape/Tab keyboard handling
-  and Shadow DOM style isolation.
+**AI support widget**
+- Grounded answers with inline `[n]` citations and a source list.
+- Local embeddings (`Xenova/all-MiniLM-L6-v2`, 384-d) — no embedding API key.
+- Fixed fallback plus an `unanswered_questions` record when retrieval is empty or the model says it
+  cannot answer; the LLM is skipped entirely when nothing relevant is found.
+- Automatic human handover when the knowledge base cannot answer (configurable per workspace),
+  plus an explicit “Talk to a human” action.
+- Live agent replies and status banners via SSE, history restore, deduplicated delivery,
+  retry-safe messages, launcher position and unread badge. Shadow DOM isolates all styles.
 
-The Day 3 admin console and live human handover are not implemented.
+**Business dashboard** (`apps/dashboard`)
+- Sign-in, self-service registration/onboarding and session management.
+- Overview with real stats, recent conversations and unanswered questions.
+- Conversation inbox: search, status/mode filters, pagination, transcript, live updates, take over,
+  send replies, return control to the AI, resolve/reopen, unread counts.
+- Knowledge base: FAQ, pasted text and PDF upload, document status, reindex, delete.
+- Widget settings: display name, greeting, colours, launcher position, allowed domains, install
+  snippet and widget key.
+- Usage & analytics: messages, AI/human handling, tokens, estimated cost, daily breakdown, model
+  and document-type breakdown.
+- Super admin console: platform stats, business directory and detail, suspend/reactivate, user
+  management (create, status, password reset), audit log, system health.
 
-## Prerequisites
+**Platform**
+- Multi-tenancy enforced in every query; admin tokens carry a business scope, platform tokens a
+  separate scope. Cross-tenant reads/writes return 404/403.
+- HMAC-signed bearer tokens, password hashing, rate limits, strict security headers and CORS,
+  origin allowlists for widget keys, request ids and structured logs.
+- Idempotent customer messages (`client_message_id`), serialized AI generation per conversation.
+- Token usage and estimated cost accounting from provider usage or a character estimate; costs are
+  explicitly labelled estimated, never billed.
+- Health endpoints for liveness/readiness and graceful shutdown.
 
-- Node.js 22 or later (tested with Node.js 22.23.0)
-- PostgreSQL 16 with the `vector` extension already available. Any existing instance works; the
-  included `docker-compose.yml` and `npm run db:up` are optional.
-- An LLM API key (needed for chat replies, not for ingestion)
+## Repository layout
 
-## 1. Configure the environment
-
-Copy `.env.example` to `.env` if needed, then set at minimum:
-
-```dotenv
-DATABASE_URL=postgresql://user:password@localhost:5432/asknovax
-AUTH_SECRET=<a long random string>
-LLM_API_KEY=<your provider key>
-LLM_BASE_URL=https://api.openai.com/v1
-LLM_MODEL=gpt-4o-mini
+```
+apps/api                Express API, ingestion worker, SSE, chat pipeline
+apps/widget             loader.js + widget.js (no build step)
+apps/dashboard          Next.js dashboard (App Router, JSX, plain CSS)
+apps/test-site          Static demo page used by the API at /demo/
+packages/database       Migrations (001–004), migrate runner, idempotent seed
+scripts                 dev.mjs, verify-day2.mjs, verify-day3.mjs, browser-check.mjs
 ```
 
-`AUTH_SECRET` signs business-admin access tokens and has no default. The other Day 2 settings
-(embedding model, retrieval threshold, chunk sizes, upload limit, optional Cloudinary) are listed
-in `.env.example`.
+## Quick start (local)
 
-## 2. Migrate and seed
+Prerequisites: Node.js 22+, PostgreSQL 16 with pgvector, and an OpenAI-compatible LLM API key.
 
 ```bash
 npm install
+cp .env.example .env        # set DATABASE_URL, AUTH_SECRET, LLM_API_KEY/LLM_MODEL
 npm run migrate
 npm run seed
+npm run dev                 # API :3000 + dashboard :3001 together
 ```
 
-The migration enables pgvector, creates the Day 1 tables and applies Day 2 changes
-(`documents.content/metadata`, `document_chunks.embedding vector(384)`). The seed is idempotent and
-creates:
+Or run them separately with `npm run dev:api` and `npm run dev:web`. Production-style start:
+`npm run build`, `npm start` (API), `npm run start:web` (dashboard).
 
-| Business | Widget key | Admin |
+URLs:
+
+| URL | Purpose |
+|---|---|
+| <http://localhost:3001> | Business dashboard |
+| <http://localhost:3001/super/login> | Super admin console |
+| <http://localhost:3000/demo/> | Demo website with the embedded widget |
+| <http://localhost:3000/widget/loader.js> | Widget loader |
+| <http://localhost:3000/api/health> | API health |
+
+### Seeded accounts
+
+| Scope | Email | Password |
 |---|---|---|
-| AskNovaX Demo Store | `demo-widget-key` | `admin@demo.test` |
-| Contoso Bikes | `contoso-widget-key` | `admin@contoso.test` |
+| Business admin (demo) | `admin@demo.test` | `SEED_ADMIN_PASSWORD` (`demo1234`) |
+| Business admin (second tenant) | `admin@contoso.test` | `SEED_ADMIN_PASSWORD` |
+| Super admin | `super@asknovax.test` | `SEED_SUPER_ADMIN_PASSWORD` (`demo1234`) |
 
-Both seeded admins use `SEED_ADMIN_PASSWORD` (default `demo1234`, development only).
+Seeded widget keys: `demo-widget-key` and `contoso-widget-key`. Passwords are development defaults
+only — change them outside local demos.
 
-## 3. Start the API
+## How the pieces fit
 
-```bash
-npm start        # or npm run dev
+### Answer flow
+
+`POST /api/widget/messages` (SSE) with `{ widgetKey, message, conversationId?, visitorId?,
+clientMessageId? }`:
+
+1. Validate the widget key, origin allowlist, conversation ownership and rate limits.
+2. Embed the question locally and search that business's chunks only.
+3. If nothing clears `RAG_MIN_SIMILARITY`, stream a fixed fallback, record the unanswered question,
+   and auto-request a human when handover is enabled — no LLM call.
+4. Otherwise stream `sources` and `token` events, then persist the assistant message with citations,
+   tokens and latency.
+5. A duplicate `clientMessageId` replays the stored answer instead of generating again. AI
+   generation is serialized per conversation with an in-process lock.
+6. `done` reports `answered`, mode, usage and sources. When a human is handling the thread, the AI is
+   never invoked.
+
+Events supported by the widget stream: `meta`, `sources`, `token`, `done`, `noanswer`, `handover`,
+`error`. Live streams (`/api/widget/events`, `/api/admin/events`) emit `ready`, `message.created`,
+`conversation.updated`, `handover.requested`, `handover.accepted`, `settings.updated` and use
+`Last-Event-ID` replay for reconnects. A freshly opened dashboard starts from “now” to avoid
+replaying old activity.
+
+### Conversation states
+
+The database stores `ai_active`, `waiting_for_human`, `human_active`, `closed`. The dashboard maps
+these to *AI active*, *Human requested*, *Human active*, *Resolved*. Takeover moves the thread to
+`human_active`; returning control moves it back to `ai_active`; resolving sets `closed`.
+
+### Usage and cost
+
+`usage_logs` records per-message prompt/completion/embedding tokens, latency and an estimated cost.
+Provider-reported usage is used when available; otherwise tokens are estimated from characters.
+Rates come from `LLM_PROMPT_PRICE_PER_1M`, `LLM_COMPLETION_PRICE_PER_1M` and
+`EMBEDDING_PRICE_PER_1M`. Treat all amounts as estimates.
+
+## API surface
+
+Authentication: `Authorization: Bearer <token>`. Business tokens only work on `/api/admin/*`,
+platform tokens only on `/api/platform/*`.
+
+| Area | Routes |
+|---|---|
+| Auth | `POST /api/auth/register`, `GET /api/auth/status` |
+| Business | `POST /api/admin/login`, `POST /api/admin/logout`, `GET /api/admin/me`, `GET /api/admin/stats`, `GET /api/admin/analytics` |
+| Conversations | `GET /api/admin/conversations`, `GET /api/admin/conversations/:id`, `POST …/takeover`, `…/release`, `…/resolve`, `…/reopen`, `…/read`, `POST …/messages`, `GET /api/admin/events` |
+| Knowledge | `GET /api/admin/knowledge`, `POST …/knowledge/faq`, `…/text`, `…/pdf`, `GET/DELETE …/knowledge/:id`, `POST …/knowledge/:id/reindex`, `GET /api/admin/unanswered` |
+| Settings | `GET/PUT /api/admin/settings`, `POST /api/admin/settings/domains`, `DELETE …/domains/:id` |
+| Widget | `GET /api/widget/config`, `GET /api/widget/history`, `POST /api/widget/messages`, `POST /api/widget/handover`, `GET /api/widget/events` |
+| Platform | `POST /api/platform/login`, `GET /api/platform/me`, `stats`, `businesses`, `businesses/:id`, `POST businesses/:id/status`, `GET users`, `POST users`, `POST users/:id/status`, `POST users/:id/password`, `GET audit`, `GET health` |
+
+### Embedding the widget
+
+Copy the snippet from **Widget settings**, or:
+
+```html
+<script src="https://your-api.example.com/widget/loader.js"
+        data-widget-key="YOUR_WIDGET_KEY" async></script>
 ```
 
-On startup the API warms the local embedding model (the first run downloads it to
-`.cache/transformers`) and starts the in-process ingestion worker that polls `ingestion_jobs`.
+Add the page's origin (for example `https://shop.example.com`) to the workspace's allowed domains.
+Origin checks also accept `*.example.com` wildcards and localhost in development. Cross-business
+widget requests are rejected.
 
-- Demo website: <http://localhost:3000/demo/>
-- Widget loader: <http://localhost:3000/widget/loader.js>
-- Health check: <http://localhost:3000/api/health>
+## Environment
 
-## Knowledge base admin API
+All settings live in `.env.example` with comments. The essentials:
 
-All routes except login require `Authorization: Bearer <token>` and are scoped to the business in
-the token. The business id is never read from the request body.
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | PostgreSQL connection string (pgvector required) |
+| `AUTH_SECRET` | Required HMAC secret for bearer tokens |
+| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | OpenAI-compatible chat provider |
+| `PUBLIC_API_BASE`, `DASHBOARD_URL` | Public API URL for the install snippet; dashboard URL for `/admin` |
+| `SEED_ADMIN_PASSWORD`, `SEED_SUPER_ADMIN_PASSWORD` | Seeded demo credentials |
+| `EMBEDDING_*`, `RAG_*`, `CHUNK_*` | Local embeddings, retrieval and chunking |
+| `INGESTION_*`, `UPLOAD_MAX_BYTES` | Background ingestion queue and upload limit |
+| `WIDGET_*`, `ADMIN_*`, `LOGIN_*`, `REGISTER_*` | Rate limits (failed logins only count toward login limits) |
+| `ADMIN_ALLOWED_ORIGINS`, `ALLOW_MISSING_WIDGET_ORIGIN` | Extra CORS origins; dev-only missing-origin tolerance |
+| `API_BASE_URL` | Next.js server rewrite target (default `http://127.0.0.1:3000`) |
+| `NEXT_PUBLIC_API_BASE` | Optional: call the API directly from the browser instead of proxying |
+| `CLOUDINARY_*` | Optional storage for original PDFs |
 
-| Method | Route | Purpose |
-|---|---|---|
-| POST | `/api/admin/login` | `{ email, password }` → bearer token |
-| GET | `/api/admin/me` | Business, user and knowledge counts |
-| GET | `/api/admin/knowledge` | List documents with chunk counts and status |
-| POST | `/api/admin/knowledge/faq` | `{ question, answer, title? }` |
-| POST | `/api/admin/knowledge/text` | `{ title, content }` |
-| POST | `/api/admin/knowledge/pdf` | multipart `file` (PDF), optional `title` |
-| GET | `/api/admin/knowledge/:id` | Document, preview and chunk list |
-| POST | `/api/admin/knowledge/:id/reindex` | Re-chunk and re-embed an existing document |
-| DELETE | `/api/admin/knowledge/:id` | Delete a document and its chunks |
-| GET | `/api/admin/unanswered` | Recent unanswered visitor questions |
+The Next dashboard proxies `/api/*` to `API_BASE_URL`, so the browser stays same-origin and needs no
+CORS configuration. `API_BASE_URL` is read when Next builds its rewrites — set it before `next build`.
 
-Example:
-
-```bash
-TOKEN=$(curl -s http://localhost:3000/api/admin/login \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"admin@demo.test","password":"demo1234"}' | node -pe "JSON.parse(require('fs').readFileSync(0)).token")
-
-curl -s http://localhost:3000/api/admin/knowledge/faq \
-  -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"question":"What is your return policy?","answer":"Returns are accepted within 30 days of delivery for unused items."}'
-
-curl -s -X POST http://localhost:3000/api/admin/knowledge/pdf \
-  -H "Authorization: Bearer $TOKEN" \
-  -F "file=@handbook.pdf" -F "title=Customer handbook"
-```
-
-Ingestion runs asynchronously; poll `GET /api/admin/knowledge/:id` until `status` is `ready` or
-`failed`. A failed job retries up to `INGESTION_MAX_ATTEMPTS` and exposes `error`.
-
-## Answer flow
-
-`POST /api/widget/messages` with `{ widgetKey, message, conversationId?, visitorId? }` returns an
-SSE stream:
-
-1. Validate the widget key, origin allowlist and rate limit; load/create the conversation.
-2. Embed the question locally and search `document_chunks` for that `business_id` only.
-3. If no chunk clears `RAG_MIN_SIMILARITY`, return a fixed fallback, save an unanswered question
-   and skip the LLM entirely.
-4. Otherwise send a `sources` event, build a delimited knowledge context, and stream `token`
-   events from the LLM.
-5. If the model replies with the internal `[[NO_ANSWER]]` marker (context did not contain the
-   answer), the visitor sees a `noanswer` event with the fallback and the question is recorded.
-6. Persist the assistant message with `citations`, tokens and latency, then send `done` with
-   `answered: true|false`.
-
-## Optional Cloudinary storage
-
-Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY` and `CLOUDINARY_API_SECRET` to store original PDFs.
-Uploads use a signed server-side request; credentials are never exposed to the widget. Without
-Cloudinary, PDFs are still extracted and indexed, with `file_url` left empty.
-
-## Verify Day 2
-
-Start the API, then run:
+## Verification
 
 ```bash
-npm run verify:day2
-# against another port/host:
-VERIFY_BASE_URL=http://localhost:3100 npm run verify:day2
+npm run verify:day3     # API + widget end-to-end (82 checks)
+npm run test:browser    # Chrome UI smoke test (43 checks)
 ```
 
-The script adds a FAQ, waits for embedding, asks a related question through the widget API, checks
-the answer and citation, asks an unrelated question and checks the fallback plus
-`unanswered_questions`, then confirms a second business cannot read/delete the first business's
-documents or retrieve its knowledge. It cleans up its verification document at the end.
+`verify:day3` covers registration, login, AI answers with citations, fallback/handover, takeover,
+human replies, live events, history, idempotent retries, settings/domains, usage and analytics,
+tenant isolation, platform admin actions, rate limiting and cleanup. It creates a
+`verify-day3@asknovax.test` workspace and leaves it in place for repeat runs.
 
-## Stopping the app
+`test:browser` drives the installed Chrome (set `CHROME_PATH` if needed) through login, overview,
+conversation handover and replies, knowledge, settings, analytics, the widget on the demo site, and
+the super admin console. It expects the API on `:3000` and the dashboard on `:3001`; set
+`WEB_BASE_URL`/`API_BASE_URL` to change that. Restart the API first if earlier test runs consumed its
+in-memory rate limits.
 
-Stop the API with `Ctrl+C`. If you used the bundled database container, `npm run db:down` stops it
-and `docker compose down -v` also deletes its data.
+## Docker
+
+```bash
+cp .env.example .env        # set AUTH_SECRET and LLM_API_KEY
+npm run up                  # db + api + dashboard
+docker compose run --rm api npm run migrate
+docker compose run --rm api npm run seed
+```
+
+- Dashboard: <http://localhost:3001>, API: <http://localhost:3000>, database on host port `55432`.
+- API environment overrides `DATABASE_URL` to the bundled `db` service; other values come from
+  `.env`.
+- The dashboard image builds with `API_BASE_URL=http://api:3000`; rebuild if the API hostname
+  changes. If you serve the dashboard from a different public origin, also set `PUBLIC_API_BASE`.
+- The local embedding model is cached in the `asknovax_models` volume.
+- Run migrations/seeding once per fresh database. `docker compose down -v` deletes both volumes.
+
+## Operational notes and limitations
+
+- Live events use an in-process event bus and rate limiter. Running multiple API replicas requires
+  Redis (or sticky sessions) for cross-instance delivery and shared limits.
+- Ingestion runs in-process; very large PDFs or a restart mid-job can leave a job `failed` after the
+  retry limit. Use reindex from the dashboard.
+- Tokens are stored in `localStorage`; the dashboard guard is navigation-only and the API is the
+  authorization boundary on every request. Use HTTPS in production.
+- Cost figures are estimates from provider usage or character counts.
+- Embeddings are 384-dimensional (`all-MiniLM-L6-v2`); changing models requires a migration.
+- The Next.js app is JavaScript/JSX only; no TypeScript build step is configured.

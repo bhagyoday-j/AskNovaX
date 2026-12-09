@@ -3,24 +3,30 @@ import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
 import { query } from '../db.js';
 import { rateLimit } from '../middleware/rateLimit.js';
-import { streamChat } from '../services/llm.js';
+import { originProblem } from '../middleware/security.js';
+import { generateGroundedAnswer } from '../services/chat.js';
 import {
-  buildContextBlock,
-  buildGroundedPrompt,
+  createConversation,
+  messageRow,
+  recordVisitorMessage,
+} from '../services/conversations.js';
+import { publish, replay, subscribe } from '../services/events.js';
+import { withKeyLock } from '../services/locks.js';
+import {
   buildSources,
-  NO_ANSWER_MARKER,
-  NO_ANSWER_TEXT,
+  fallbackText,
+  fitSourcesToContext,
   recordUnansweredQuestion,
   retrieveKnowledge,
   toCitations,
 } from '../services/rag.js';
-import { isOriginAllowed } from '../utils/origin.js';
-import { createSentinelFilter } from '../utils/sentinel.js';
-import { openSse, sendSse } from '../utils/sse.js';
+import { recordChatUsage } from '../services/usage.js';
+import { openSse, sendSse, sendSseRaw, sseHeartbeat } from '../utils/sse.js';
 
 const router = Router();
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_MESSAGE_LENGTH = 2000;
+const MAX_VISITOR_ID = 100;
 
 const messageLimiter = rateLimit({
   max: config.rateLimit.max,
@@ -28,18 +34,44 @@ const messageLimiter = rateLimit({
   key: (req) => `${req.ip}:${req.body?.widgetKey ?? 'unknown'}`,
 });
 
+const configLimiter = rateLimit({
+  max: 120,
+  windowMs: 60_000,
+  key: (req) => req.ip,
+});
+
+const handoverLimiter = rateLimit({
+  max: config.rateLimit.handoverMax,
+  windowMs: config.rateLimit.windowMs,
+  key: (req) => `${req.ip}:${req.body?.conversationId ?? 'unknown'}`,
+  message: 'Too many handover requests. Please wait a moment.',
+});
+
+const eventsLimiter = rateLimit({
+  max: 30,
+  windowMs: 60_000,
+  key: (req) => req.ip,
+});
+
 function fail(res, status, error) {
   return res.status(status).json({ error });
 }
 
+function isUuid(value) {
+  return typeof value === 'string' && UUID_RE.test(value);
+}
+
 async function loadWidget(widgetKey) {
+  if (typeof widgetKey !== 'string' || !widgetKey.trim() || widgetKey.length > 200) return null;
+
   const { rows } = await query(
     `SELECT b.id AS business_id, b.name, b.status,
-            wc.widget_key, wc.greeting, wc.appearance, wc.handover_enabled
+            wc.widget_key, wc.greeting, wc.appearance, wc.handover_enabled,
+            wc.display_name, wc.launcher_position
        FROM widget_configs wc
        JOIN businesses b ON b.id = wc.business_id
       WHERE wc.widget_key = $1`,
-    [widgetKey]
+    [widgetKey.trim()]
   );
   if (!rows[0]) return null;
 
@@ -51,15 +83,70 @@ async function loadWidget(widgetKey) {
   return { ...rows[0], domains: domains.rows.map((row) => row.domain) };
 }
 
-function originError(req, widget) {
-  const origin = req.get('origin');
-  if (!origin) {
-    return config.isDev ? null : 'Missing Origin header.';
+function primaryColorOf(appearance) {
+  const value = appearance && typeof appearance === 'object' ? appearance.primaryColor : null;
+  return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : '#6a5fc1';
+}
+
+/** Loads a conversation only when it belongs to the widget's business and visitor. */
+async function loadConversation({ widget, conversationId, visitorId }) {
+  const { rows } = await query(
+    `SELECT id, business_id, visitor_id, status, assigned_user_id,
+            admin_unread_count, human_requested_at, resolved_at, created_at, last_message_at
+       FROM conversations
+      WHERE id = $1 AND business_id = $2`,
+    [conversationId, widget.business_id]
+  );
+  const conversation = rows[0];
+  if (!conversation) return { error: 'Conversation not found.', status: 404 };
+  if (visitorId && conversation.visitor_id !== visitorId) {
+    return { error: 'Conversation not found.', status: 404 };
   }
-  if (!isOriginAllowed(origin, widget.domains)) {
-    return 'This website is not allowed to use this widget.';
+  return { conversation };
+}
+
+function originBlocked(req, res, widget) {
+  const blocked = originProblem(req, {
+    domains: widget.domains,
+    allowMissing: config.security.allowMissingWidgetOrigin,
+  });
+  if (blocked) {
+    fail(res, 403, blocked);
+    return true;
   }
-  return null;
+  return false;
+}
+
+async function requestHuman({ widget, conversation, reason, question = null }) {
+  if (!widget.handover_enabled) return null;
+
+  const { rows } = await query(
+    `UPDATE conversations
+        SET status = CASE WHEN status = 'ai_active' THEN 'waiting_for_human' ELSE status END,
+            human_requested_at = COALESCE(human_requested_at, now()),
+            updated_at = now()
+      WHERE id = $1 AND business_id = $2 AND status IN ('ai_active', 'waiting_for_human')
+      RETURNING status, human_requested_at`,
+    [conversation.id, widget.business_id]
+  );
+  if (!rows[0]) return null;
+
+  await query(
+    `INSERT INTO handover_events (conversation_id, business_id, event)
+     VALUES ($1, $2, $3)`,
+    [conversation.id, widget.business_id, reason]
+  );
+
+  publish(widget.business_id, 'handover.requested', {
+    conversationId: conversation.id,
+    status: rows[0].status,
+    mode: 'human',
+    reason,
+    question: question ? String(question).slice(0, 500) : null,
+    visitorId: conversation.visitor_id,
+  });
+
+  return rows[0];
 }
 
 async function saveAssistantMessage({
@@ -68,24 +155,50 @@ async function saveAssistantMessage({
   content,
   citations,
   latencyMs,
+  promptTokens = 0,
+  completionTokens = 0,
+  usageEstimated = true,
 }) {
-  const tokens = Math.ceil(content.length / 4);
   const saved = await query(
     `INSERT INTO messages (conversation_id, business_id, role, content, citations, tokens, latency_ms)
      VALUES ($1, $2, 'assistant', $3, $4, $5, $6)
-     RETURNING id`,
-    [conversationId, businessId, content, JSON.stringify(citations), tokens, latencyMs]
+     RETURNING *`,
+    [
+      conversationId,
+      businessId,
+      content,
+      JSON.stringify(citations),
+      promptTokens + completionTokens,
+      latencyMs,
+    ]
   );
 
-  await query(
-    `INSERT INTO usage_logs (business_id, type, tokens) VALUES ($1, 'chat', $2)`,
-    [businessId, tokens]
-  );
+  await recordChatUsage({
+    businessId,
+    conversationId,
+    messageId: saved.rows[0].id,
+    promptTokens,
+    completionTokens,
+    model: config.llm.model,
+    source: 'widget',
+    estimated: usageEstimated,
+  });
 
-  return { messageId: saved.rows[0].id, tokens };
+  return messageRow(saved.rows[0]);
 }
 
-router.get('/config', async (req, res, next) => {
+function streamMode(res, conversationId, status) {
+  const mode = status === 'human_active' || status === 'waiting_for_human' ? 'human' : 'ai';
+  sendSse(res, 'mode', {
+    conversationId,
+    status,
+    mode,
+    humanRequested: status === 'waiting_for_human',
+  });
+  return mode;
+}
+
+router.get('/config', configLimiter, async (req, res, next) => {
   try {
     const widgetKey = String(req.query.key || '').trim();
     if (!widgetKey) return fail(res, 400, 'Missing widget key.');
@@ -93,15 +206,19 @@ router.get('/config', async (req, res, next) => {
     const widget = await loadWidget(widgetKey);
     if (!widget) return fail(res, 404, 'Unknown widget key.');
     if (widget.status !== 'active') return fail(res, 403, 'This widget is suspended.');
-
-    const blocked = originError(req, widget);
-    if (blocked) return fail(res, 403, blocked);
+    if (originBlocked(req, res, widget)) return undefined;
 
     res.set('Vary', 'Origin');
     return res.json({
       businessName: widget.name,
+      displayName: widget.display_name || widget.name,
       greeting: widget.greeting,
-      appearance: widget.appearance,
+      primaryColor: primaryColorOf(widget.appearance),
+      launcherPosition: widget.launcher_position,
+      appearance: {
+        primaryColor: primaryColorOf(widget.appearance),
+        launcherPosition: widget.launcher_position,
+      },
       handoverEnabled: widget.handover_enabled,
     });
   } catch (error) {
@@ -109,23 +226,145 @@ router.get('/config', async (req, res, next) => {
   }
 });
 
+router.get('/history', configLimiter, async (req, res, next) => {
+  try {
+    const widgetKey = String(req.query.key || '').trim();
+    const conversationId = String(req.query.conversationId || '');
+    const visitorId = String(req.query.visitorId || '');
+    if (!widgetKey) return fail(res, 400, 'Missing widget key.');
+    if (!isUuid(conversationId)) return fail(res, 400, 'Invalid conversation id.');
+    if (!visitorId) return fail(res, 400, 'Missing visitor id.');
+
+    const widget = await loadWidget(widgetKey);
+    if (!widget) return fail(res, 404, 'Unknown widget key.');
+    if (widget.status !== 'active') return fail(res, 403, 'This widget is suspended.');
+    if (originBlocked(req, res, widget)) return undefined;
+
+    const loaded = await loadConversation({ widget, conversationId, visitorId });
+    if (loaded.error) return fail(res, loaded.status, loaded.error);
+
+    const { rows } = await query(
+      `SELECT * FROM messages
+        WHERE conversation_id = $1 AND business_id = $2
+        ORDER BY created_at DESC
+        LIMIT 100`,
+      [conversationId, widget.business_id]
+    );
+
+    return res.json({
+      conversationId,
+      status: loaded.conversation.status,
+      messages: rows.reverse().map(messageRow),
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 router.post('/messages', messageLimiter, async (req, res, next) => {
-  let streaming = false;
-  let finished = false;
-  let controller = null;
+  const body = req.body ?? {};
+  const widgetKey = typeof body.widgetKey === 'string' ? body.widgetKey.trim() : '';
+  const rawMessage = typeof body.message === 'string' ? body.message : '';
+  const message = rawMessage.trim();
+  const clientMessageId =
+    typeof body.clientMessageId === 'string' && body.clientMessageId.length <= 100
+      ? body.clientMessageId
+      : null;
+
+  if (!widgetKey) return fail(res, 400, 'Missing widget key.');
+  if (!message) return fail(res, 400, 'Message is required.');
+  if (message.length > MAX_MESSAGE_LENGTH) {
+    return fail(res, 400, `Message must be ${MAX_MESSAGE_LENGTH} characters or fewer.`);
+  }
 
   try {
-    const { widgetKey, message, conversationId, visitorId } = req.body ?? {};
+    const widget = await loadWidget(widgetKey);
+    if (!widget) return fail(res, 404, 'Unknown widget key.');
+    if (widget.status !== 'active') return fail(res, 403, 'This widget is suspended.');
+    if (originBlocked(req, res, widget)) return undefined;
 
-    if (typeof widgetKey !== 'string' || !widgetKey.trim()) {
-      return fail(res, 400, 'Missing widget key.');
+    const suppliedVisitorId =
+      typeof body.visitorId === 'string' ? body.visitorId.trim().slice(0, MAX_VISITOR_ID) : '';
+    const visitorId = suppliedVisitorId || randomUUID();
+
+    let conversationId = null;
+    let conversation = null;
+
+    if (body.conversationId) {
+      if (!isUuid(body.conversationId)) return fail(res, 400, 'Invalid conversation id.');
+      conversationId = body.conversationId;
+    } else {
+      conversation = await createConversation({ businessId: widget.business_id, visitorId });
+      conversationId = conversation.id;
     }
-    if (typeof message !== 'string' || !message.trim()) {
-      return fail(res, 400, 'Message is required.');
+
+    const recorded = await recordVisitorMessage({
+      businessId: widget.business_id,
+      conversationId,
+      visitorId: suppliedVisitorId || null,
+      content: message,
+      clientMessageId,
+    });
+
+    if (recorded.notFound) return fail(res, 404, 'Conversation not found.');
+    if (recorded.forbidden) return fail(res, 403, 'Conversation not found.');
+
+    conversation = recorded.conversation;
+    if (!recorded.duplicate) {
+      publish(widget.business_id, 'message.created', {
+        conversationId,
+        status: conversation.status,
+        mode: conversation.status === 'ai_active' ? 'ai' : 'human',
+        message: recorded.message,
+        visitorId,
+      });
     }
-    if (message.length > MAX_MESSAGE_LENGTH) {
-      return fail(res, 400, `Message must be ${MAX_MESSAGE_LENGTH} characters or fewer.`);
+
+    // A retried request must never produce a second AI answer: if a reply
+    // already exists for this visitor message, replay it.
+    if (recorded.duplicate) {
+      const { rows } = await query(
+        `SELECT * FROM messages
+          WHERE conversation_id = $1 AND business_id = $2
+            AND role = 'assistant' AND created_at >= $3
+          ORDER BY created_at
+          LIMIT 1`,
+        [conversationId, widget.business_id, recorded.message.createdAt]
+      );
+      if (rows[0]) {
+        const citations = Array.isArray(rows[0].citations) ? rows[0].citations : [];
+        const answered = citations.length > 0;
+        openSse(res);
+        sendSse(res, 'meta', { conversationId, visitorId });
+        sendSse(res, 'sources', { sources: citations, answered });
+        sendSse(res, 'token', { text: rows[0].content });
+        if (!answered) sendSse(res, 'noanswer', { message: rows[0].content, answered: false });
+        sendSse(res, 'done', {
+          conversationId,
+          messageId: rows[0].id,
+          answered,
+          replayed: true,
+          mode: 'ai',
+        });
+        return res.end();
+      }
     }
+
+    res.set('Vary', 'Origin');
+
+    if (conversation.status !== 'ai_active') {
+      openSse(res);
+      sendSse(res, 'meta', { conversationId, visitorId });
+      streamMode(res, conversationId, conversation.status);
+      sendSse(res, 'done', {
+        conversationId,
+        answered: false,
+        mode: 'human',
+        messageId: recorded.message.id,
+      });
+      return res.end();
+    }
+
     if (!config.llm.apiKey) {
       return fail(
         res,
@@ -134,201 +373,331 @@ router.post('/messages', messageLimiter, async (req, res, next) => {
       );
     }
 
-    const widget = await loadWidget(widgetKey.trim());
-    if (!widget) return fail(res, 404, 'Unknown widget key.');
-    if (widget.status !== 'active') return fail(res, 403, 'This widget is suspended.');
-
-    const blocked = originError(req, widget);
-    if (blocked) return fail(res, 403, blocked);
-
-    let activeConversationId = null;
-    if (conversationId) {
-      if (typeof conversationId !== 'string' || !UUID_RE.test(conversationId)) {
-        return fail(res, 400, 'Invalid conversation id.');
-      }
-      const existing = await query(
-        `SELECT id FROM conversations
-          WHERE id = $1 AND business_id = $2 AND status <> 'closed'`,
-        [conversationId, widget.business_id]
-      );
-      if (existing.rowCount === 0) {
-        return fail(res, 404, 'Conversation not found.');
-      }
-      activeConversationId = conversationId;
-    } else {
-      const visitor =
-        typeof visitorId === 'string' && visitorId.trim().length > 0
-          ? visitorId.trim().slice(0, 100)
-          : randomUUID();
-      const created = await query(
-        `INSERT INTO conversations (business_id, visitor_id)
-         VALUES ($1, $2) RETURNING id`,
-        [widget.business_id, visitor]
-      );
-      activeConversationId = created.rows[0].id;
-    }
-
-    const userText = message.trim();
-    await query(
-      `INSERT INTO messages (conversation_id, business_id, role, content)
-       VALUES ($1, $2, 'visitor', $3)`,
-      [activeConversationId, widget.business_id, userText]
-    );
-    await query('UPDATE conversations SET updated_at = now() WHERE id = $1', [
-      activeConversationId,
-    ]);
-
-    // Retrieve first so a knowledge search failure is a normal HTTP error, not
-    // an SSE stream that dies before producing tokens.
+    // Retrieval happens before the stream opens so a failure is a normal HTTP
+    // error the widget can retry, not a stream that dies mid-answer.
     let sources;
     try {
-      const chunks = await retrieveKnowledge(widget.business_id, userText);
-      sources = buildSources(chunks);
+      const chunks = await retrieveKnowledge(widget.business_id, message);
+      sources = fitSourcesToContext(buildSources(chunks));
     } catch (error) {
       console.error('[rag] knowledge retrieval failed:', error.message);
-      return fail(
-        res,
-        503,
-        'Knowledge search is temporarily unavailable. Please try again.'
-      );
+      return fail(res, 503, 'Knowledge search is temporarily unavailable. Please try again.');
     }
 
-    const history = await query(
-      `SELECT role, content FROM messages
-        WHERE conversation_id = $1
-        ORDER BY created_at DESC
-        LIMIT 20`,
-      [activeConversationId]
-    );
+    return await withKeyLock(`chat:${conversationId}`, async () => {
+      // Re-check under the lock: a human may have taken over meanwhile.
+      const current = await query(
+        `SELECT status FROM conversations WHERE id = $1 AND business_id = $2`,
+        [conversationId, widget.business_id]
+      );
+      const status = current.rows[0]?.status;
+      if (!status) return fail(res, 404, 'Conversation not found.');
 
-    const llmMessages = [
-      {
-        role: 'system',
-        content: `${buildGroundedPrompt(widget)}\n\n${buildContextBlock(sources)}`,
-      },
-      ...history.rows.reverse().map((row) => ({
-        role: row.role === 'visitor' ? 'user' : 'assistant',
-        content: row.content,
-      })),
-    ];
+      if (status !== 'ai_active') {
+        openSse(res);
+        sendSse(res, 'meta', { conversationId, visitorId });
+        streamMode(res, conversationId, status);
+        sendSse(res, 'done', {
+          conversationId,
+          answered: false,
+          mode: 'human',
+          messageId: recorded.message.id,
+        });
+        return res.end();
+      }
+
+      openSse(res);
+      sendSse(res, 'meta', { conversationId, visitorId, mode: 'ai' });
+
+      const startedAt = Date.now();
+      const citations = toCitations(sources);
+      const controller = new AbortController();
+      let finished = false;
+      res.on('close', () => {
+        if (!finished) controller.abort();
+      });
+
+      const noAnswerText = fallbackText(widget.handover_enabled);
+
+      try {
+        if (sources.length === 0) {
+          sendSse(res, 'sources', { sources: [], answered: false });
+          sendSse(res, 'token', { text: noAnswerText });
+
+          const saved = await saveAssistantMessage({
+            conversationId,
+            businessId: widget.business_id,
+            content: noAnswerText,
+            citations: [],
+            latencyMs: Date.now() - startedAt,
+          });
+          await recordUnansweredQuestion({
+            businessId: widget.business_id,
+            conversationId,
+            question: message,
+          });
+
+          let handover = null;
+          if (widget.handover_enabled) {
+            handover = await requestHuman({
+              widget,
+              conversation: { ...conversation, id: conversationId },
+              reason: 'ai_could_not_answer',
+              question: message,
+            });
+          }
+          if (handover) {
+            sendSse(res, 'handover', {
+              status: handover.status,
+              mode: 'human',
+              reason: 'ai_could_not_answer',
+            });
+          }
+
+          finished = true;
+          sendSse(res, 'done', {
+            conversationId,
+            messageId: saved.id,
+            answered: false,
+            mode: handover ? 'human' : 'ai',
+            handoverRequested: Boolean(handover),
+            latencyMs: Date.now() - startedAt,
+          });
+          return res.end();
+        }
+
+        sendSse(res, 'sources', { sources: citations, answered: true });
+
+        let streamed = '';
+        const result = await generateGroundedAnswer({
+          widget,
+          sources,
+          conversationId,
+          businessId: widget.business_id,
+          signal: controller.signal,
+          onToken: (text) => {
+            streamed += text;
+            sendSse(res, 'token', { text });
+          },
+        });
+
+        if (!result.answered) {
+          sendSse(res, 'noanswer', { message: noAnswerText, answered: false });
+          const saved = await saveAssistantMessage({
+            conversationId,
+            businessId: widget.business_id,
+            content: noAnswerText,
+            citations: [],
+            latencyMs: Date.now() - startedAt,
+            promptTokens: result.promptTokens,
+            completionTokens: result.completionTokens,
+            usageEstimated: result.usageEstimated,
+          });
+          await recordUnansweredQuestion({
+            businessId: widget.business_id,
+            conversationId,
+            question: message,
+          });
+
+          let handover = null;
+          if (widget.handover_enabled) {
+            handover = await requestHuman({
+              widget,
+              conversation: { ...conversation, id: conversationId },
+              reason: 'ai_could_not_answer',
+              question: message,
+            });
+          }
+          if (handover) {
+            sendSse(res, 'handover', {
+              status: handover.status,
+              mode: 'human',
+              reason: 'ai_could_not_answer',
+            });
+          }
+
+          finished = true;
+          sendSse(res, 'done', {
+            conversationId,
+            messageId: saved.id,
+            answered: false,
+            mode: handover ? 'human' : 'ai',
+            handoverRequested: Boolean(handover),
+            latencyMs: Date.now() - startedAt,
+          });
+          return res.end();
+        }
+
+        const saved = await saveAssistantMessage({
+          conversationId,
+          businessId: widget.business_id,
+          content: result.answer || streamed,
+          citations,
+          latencyMs: Date.now() - startedAt,
+          promptTokens: result.promptTokens,
+          completionTokens: result.completionTokens,
+          usageEstimated: result.usageEstimated,
+        });
+
+        publish(widget.business_id, 'message.created', {
+          conversationId,
+          status: 'ai_active',
+          mode: 'ai',
+          message: saved,
+          visitorId,
+        });
+
+        finished = true;
+        sendSse(res, 'done', {
+          conversationId,
+          messageId: saved.id,
+          answered: true,
+          mode: 'ai',
+          latencyMs: Date.now() - startedAt,
+          sources: citations,
+        });
+        return res.end();
+      } catch (error) {
+        finished = true;
+        if (error.code === 'LLM_ABORTED' && res.destroyed) return undefined;
+
+        console.error('[chat]', error.message);
+        if (!res.writableEnded) {
+          sendSse(res, 'error', {
+            error:
+              error.userMessage ||
+              'The assistant is temporarily unavailable. Please try again.',
+          });
+          res.end();
+        }
+        return undefined;
+      }
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post('/handover', handoverLimiter, async (req, res, next) => {
+  try {
+    const body = req.body ?? {};
+    const widgetKey = typeof body.widgetKey === 'string' ? body.widgetKey.trim() : '';
+    const suppliedConversationId =
+      typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
+    const visitorId = typeof body.visitorId === 'string' ? body.visitorId.trim() : '';
+
+    if (!widgetKey) return fail(res, 400, 'Missing widget key.');
+    if (!visitorId || visitorId.length > MAX_VISITOR_ID) {
+      return fail(res, 400, 'Missing or invalid visitor id.');
+    }
+
+    const widget = await loadWidget(widgetKey);
+    if (!widget) return fail(res, 404, 'Unknown widget key.');
+    if (widget.status !== 'active') return fail(res, 403, 'This widget is suspended.');
+    if (originBlocked(req, res, widget)) return undefined;
+    if (!widget.handover_enabled) {
+      return fail(res, 403, 'Human handover is not available for this business.');
+    }
+
+    let conversation;
+    if (suppliedConversationId) {
+      if (!isUuid(suppliedConversationId)) return fail(res, 400, 'Invalid conversation id.');
+      const loaded = await loadConversation({
+        widget,
+        conversationId: suppliedConversationId,
+        visitorId,
+      });
+      if (loaded.error) return fail(res, loaded.status, loaded.error);
+      conversation = loaded.conversation;
+    } else {
+      conversation = await createConversation({ businessId: widget.business_id, visitorId });
+    }
+
+    if (conversation.status === 'closed') {
+      return fail(res, 409, 'This conversation is resolved. Send a new message to reopen it.');
+    }
+    if (conversation.status === 'human_active') {
+      return res.json({ status: 'human_active', mode: 'human', conversationId: conversation.id });
+    }
+
+    const updated = await requestHuman({
+      widget,
+      conversation,
+      reason: 'visitor_requested_human',
+    });
+
+    return res.json({
+      status: updated?.status || conversation.status,
+      mode: 'human',
+      conversationId: conversation.id,
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.get('/events', eventsLimiter, async (req, res, next) => {
+  try {
+    const widgetKey = String(req.query.key || '').trim();
+    const conversationId = String(req.query.conversationId || '');
+    const visitorId = String(req.query.visitorId || '');
+    if (!widgetKey || !isUuid(conversationId) || !visitorId) {
+      return fail(res, 400, 'Missing widget key, conversation id or visitor id.');
+    }
+
+    const widget = await loadWidget(widgetKey);
+    if (!widget) return fail(res, 404, 'Unknown widget key.');
+    if (widget.status !== 'active') return fail(res, 403, 'This widget is suspended.');
+    if (originBlocked(req, res, widget)) return undefined;
+
+    const loaded = await loadConversation({ widget, conversationId, visitorId });
+    if (loaded.error) return fail(res, loaded.status, loaded.error);
+
+    const lastEventId = Number(
+      req.get('last-event-id') || req.query.lastEventId || 0
+    );
 
     res.set('Vary', 'Origin');
     openSse(res);
-    streaming = true;
-    sendSse(res, 'meta', { conversationId: activeConversationId });
+    sendSse(res, 'ready', {
+      conversationId,
+      status: loaded.conversation.status,
+      mode:
+        loaded.conversation.status === 'human_active' ||
+        loaded.conversation.status === 'waiting_for_human'
+          ? 'human'
+          : 'ai',
+    });
 
-    const startedAt = Date.now();
-    const citations = toCitations(sources);
+    for (const item of replay(widget.business_id, lastEventId)) {
+      if (item.conversationId !== conversationId) continue;
+      sendSseRaw(res, item.id, item.event, item.data);
+    }
 
-    if (sources.length === 0) {
-      sendSse(res, 'sources', { sources: [], answered: false });
-      sendSse(res, 'token', { text: NO_ANSWER_TEXT });
+    const unsubscribe = subscribe(widget.business_id, (item) => {
+      if (item.event === 'shutdown') {
+        res.end();
+        return;
+      }
+      if (item.conversationId !== conversationId) return;
+      sendSseRaw(res, item.id, item.event, item.data);
+    });
 
-      const saved = await saveAssistantMessage({
-        conversationId: activeConversationId,
-        businessId: widget.business_id,
-        content: NO_ANSWER_TEXT,
-        citations: [],
-        latencyMs: Date.now() - startedAt,
-      });
-      await recordUnansweredQuestion({
-        businessId: widget.business_id,
-        conversationId: activeConversationId,
-        question: userText,
-      });
-
-      finished = true;
-      sendSse(res, 'done', {
-        conversationId: activeConversationId,
-        messageId: saved.messageId,
-        tokens: saved.tokens,
-        latencyMs: Date.now() - startedAt,
-        answered: false,
-      });
+    if (!unsubscribe) {
+      sendSse(res, 'error', { error: 'Too many live connections. Please try again.' });
       return res.end();
     }
 
-    sendSse(res, 'sources', { sources: citations, answered: true });
+    const heartbeat = setInterval(() => sseHeartbeat(res), config.security.sseHeartbeatMs);
+    heartbeat.unref();
 
-    controller = new AbortController();
-    res.on('close', () => {
-      if (!finished) controller.abort();
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
     });
 
-    let answer = '';
-    const filter = createSentinelFilter(NO_ANSWER_MARKER, (text) => {
-      answer += text;
-      sendSse(res, 'token', { text });
-    });
-
-    await streamChat({
-      messages: llmMessages,
-      signal: controller.signal,
-      onToken: (text) => filter.push(text),
-    });
-    filter.finish();
-
-    const answered = !filter.noAnswer && answer.trim().length > 0;
-
-    if (!answered) {
-      sendSse(res, 'noanswer', { message: NO_ANSWER_TEXT, answered: false });
-      const saved = await saveAssistantMessage({
-        conversationId: activeConversationId,
-        businessId: widget.business_id,
-        content: NO_ANSWER_TEXT,
-        citations: [],
-        latencyMs: Date.now() - startedAt,
-      });
-      await recordUnansweredQuestion({
-        businessId: widget.business_id,
-        conversationId: activeConversationId,
-        question: userText,
-      });
-
-      finished = true;
-      sendSse(res, 'done', {
-        conversationId: activeConversationId,
-        messageId: saved.messageId,
-        tokens: saved.tokens,
-        latencyMs: Date.now() - startedAt,
-        answered: false,
-      });
-      return res.end();
-    }
-
-    const finalAnswer = answer.trim();
-    const saved = await saveAssistantMessage({
-      conversationId: activeConversationId,
-      businessId: widget.business_id,
-      content: finalAnswer,
-      citations,
-      latencyMs: Date.now() - startedAt,
-    });
-
-    finished = true;
-    sendSse(res, 'done', {
-      conversationId: activeConversationId,
-      messageId: saved.messageId,
-      tokens: saved.tokens,
-      latencyMs: Date.now() - startedAt,
-      answered: true,
-      sources: citations,
-    });
-    return res.end();
+    return undefined;
   } catch (error) {
-    finished = true;
-    console.error('[chat]', error.message);
-
-    if (streaming && !res.writableEnded) {
-      sendSse(res, 'error', {
-        error:
-          error.userMessage ||
-          'The assistant is temporarily unavailable. Please try again.',
-      });
-      res.end();
-      return;
-    }
-
     return next(error);
   }
 });
