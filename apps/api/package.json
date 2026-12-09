@@ -8,8 +8,11 @@
     "start": "node src/server.js"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
+    "multer": "^2.5.0",
+    "pdf-parse": "^2.4.5",
     "pg": "^8.13.1"
   }
 }

@@ -105,7 +105,8 @@
       <h1>A tiny storefront to test the embeddable assistant.</h1>
       <p class="lede">
         This page loads the AskNovaX widget with a single script tag. Open the chat bubble in the
-        bottom-right corner and send a message to test streaming responses.
+        bottom-right corner and ask about the demo store to test grounded, streamed answers with
+        source citations.
       </p>
 
       <div class="grid">
@@ -114,8 +115,12 @@
           <p>One script tag with a widget key. Styles are isolated in a Shadow DOM.</p>
         </div>
         <div class="card">
-          <h2>Streaming replies</h2>
-          <p>Tokens arrive over SSE and render as the model produces them.</p>
+          <h2>Grounded answers</h2>
+          <p>Replies stream over SSE and are limited to this business's knowledge base.</p>
+        </div>
+        <div class="card">
+          <h2>Source citations</h2>
+          <p>Each answer lists the FAQ, text or PDF article it was grounded in.</p>
         </div>
         <div class="card">
           <h2>Tenant checks</h2>
@@ -124,8 +129,10 @@
       </div>
 
       <div class="hint">
-        Demo widget key: <code>demo-widget-key</code>. The API must be running on
-        <code>http://localhost:3000</code> and <code>LLM_API_KEY</code> must be set for replies.
+        Demo widget key: <code>demo-widget-key</code>. Add knowledge with the admin API
+        (<code>POST /api/admin/knowledge/faq</code>), then ask something like
+        <em>“What is the return policy?”</em>. The API must be running on
+        <code>http://localhost:3000</code> with <code>LLM_API_KEY</code> set for replies.
       </div>
     </main>
 

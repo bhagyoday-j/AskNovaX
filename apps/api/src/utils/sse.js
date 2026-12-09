@@ -9,6 +9,6 @@ export function openSse(res) {
 }
 
 export function sendSse(res, event, data) {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed) return;
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }

@@ -12,6 +12,7 @@
     "start": "npm run start --workspace apps/api",
     "migrate": "npm run migrate --workspace packages/database",
     "seed": "npm run seed --workspace packages/database",
+    "verify:day2": "node scripts/verify-day2.mjs",
     "db:up": "docker compose up -d db",
     "db:down": "docker compose down"
   }

@@ -3,14 +3,18 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { config } from './config.js';
 import { pool, query } from './db.js';
+import adminRouter from './routes/admin.js';
 import widgetRouter from './routes/widget.js';
+import { warmupEmbeddings } from './services/embeddings.js';
+import { startIngestionWorker } from './services/ingestion.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appsDir = path.resolve(__dirname, '../..');
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '16kb' }));
+// Pasted knowledge documents can be larger than a chat message.
+app.use(express.json({ limit: '1mb' }));
 
 // The widget API is public and credential-free; tenancy is enforced per request.
 app.use('/api/widget', (req, res, next) => {
@@ -53,6 +57,7 @@ app.get('/api/health', async (req, res) => {
   }
 });
 
+app.use('/api/admin', adminRouter);
 app.use('/api/widget', widgetRouter);
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found.' }));
@@ -72,6 +77,16 @@ const server = app.listen(config.port, () => {
     config.llm.apiKey
       ? `LLM provider: ${config.llm.baseUrl} (${config.llm.model})`
       : 'LLM provider: not configured (set LLM_API_KEY in .env)'
+  );
+
+  warmupEmbeddings()
+    .then(() => console.log(`[embeddings] ready (${config.embeddings.model})`))
+    .catch((error) =>
+      console.error('[embeddings] model could not be loaded:', error.message)
+    );
+
+  startIngestionWorker().catch((error) =>
+    console.error('[ingestion] worker failed to start:', error.message)
   );
 });
 
