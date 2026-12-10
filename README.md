@@ -180,9 +180,17 @@ CORS configuration. `API_BASE_URL` is read when Next builds its rewrites — set
 ## Verification
 
 ```bash
+npm test                # unit + endpoint tests (retrieval, handover, SSE)
 npm run verify:day3     # API + widget end-to-end (82 checks)
 npm run test:browser    # Chrome UI smoke test (43 checks)
 ```
+
+`npm test` runs with Node's built-in test runner and a stubbed in-memory database, so it needs
+neither PostgreSQL nor an LLM key. It covers tenant-scoped retrieval and source fitting, visitor
+handover (creation, allowlist, ownership, limits), the streaming message endpoint (grounded
+answers, fallback/handover, human mode, input limits, error events and retry replay), and the admin
+conversation and widget-settings routes (auth, filters, takeover/resolve lifecycle, human replies,
+settings validation and domain management).
 
 `verify:day3` covers registration, login, AI answers with citations, fallback/handover, takeover,
 human replies, live events, history, idempotent retries, settings/domains, usage and analytics,

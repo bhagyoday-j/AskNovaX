@@ -1,0 +1,51 @@
+services:
+
+  # Node.js API
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+
+    container_name: asknovax-api-dev
+
+    command: npm run dev --workspace @asknovax/api
+
+    ports:
+      - "3000:3000"
+
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+
+    volumes:
+      - .:/app
+      - node_modules:/app/node_modules
+
+  # Next.js Dashboard
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+
+    container_name: asknovax-dashboard-dev
+
+    command: npm run dev --workspace @asknovax/dashboard
+
+    ports:
+      - "3001:3001"
+
+    environment:
+      NODE_ENV: development
+      API_BASE_URL: http://api:3000
+
+    volumes:
+      - .:/app
+      - node_modules:/app/node_modules
+      - dashboard_next:/app/apps/dashboard/.next
+
+    depends_on:
+      - api
+
+volumes:
+  node_modules:
+  dashboard_next:

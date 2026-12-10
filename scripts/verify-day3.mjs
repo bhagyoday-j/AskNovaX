@@ -638,7 +638,18 @@ async function main() {
 
   /* --------------------------- Tenant isolation -------------------------- */
   const demoConversations = await request('/api/admin/conversations?pageSize=1', { token: demoToken });
-  const demoConversationId = demoConversations.data?.conversations?.[0]?.id;
+  let demoConversationId = demoConversations.data?.conversations?.[0]?.id;
+
+  // A fresh database has no demo traffic yet. Create one conversation through
+  // the public widget so the cross-tenant checks always have a target.
+  if (!demoConversationId) {
+    const demoHandover = await request('/api/widget/handover', {
+      method: 'POST',
+      origin: 'http://localhost:3000',
+      body: { widgetKey: 'demo-widget-key', visitorId: 'verify-day3-demo-isolation' },
+    });
+    demoConversationId = demoHandover.data?.conversationId;
+  }
 
   check(
     'Business A cannot read Business B conversations',
