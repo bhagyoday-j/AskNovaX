@@ -207,8 +207,35 @@ async function tick() {
 /**
  * Starts the in-process ingestion worker. The API and worker share one process
  * at this scale; the job table keeps the work durable and resumable.
+ *
+ * Waits until the database schema exists, then starts the worker.
+ *
+ * The API container is started before the migration step in a fresh install,
+ * so it must not die on `relation does not exist` — jobs are picked up
+ * automatically once the schema is there.
  */
 export async function startIngestionWorker() {
+  if (timer) return;
+
+  const deadline = Date.now() + 120_000;
+
+  while (Date.now() < deadline) {
+    try {
+      await query(`SELECT 1 FROM ingestion_jobs LIMIT 1`);
+      break;
+    } catch (error) {
+      if (String(error?.message).includes('does not exist')) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  if (Date.now() >= deadline) {
+    logger.warn('Ingestion worker not started: ingestion_jobs is still missing');
+    return;
+  }
   if (timer) return;
 
   // A single API instance means jobs left "processing" by a restart are safe to requeue.

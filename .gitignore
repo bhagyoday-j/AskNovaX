@@ -6,3 +6,7 @@ dist/
 coverage/
 temp/
 .cache/
+
+# local build artifacts
+asknovax-0.1.0.zip
+vector-embedding.zip
