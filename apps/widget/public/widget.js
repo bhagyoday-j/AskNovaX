@@ -599,6 +599,14 @@
       scrollToBottom();
     } else if (eventName === 'noanswer') {
       turn.noAnswer = payload.message || 'I could not answer that from the knowledge base.';
+      // The server can reject an off-script answer after tokens were sent
+      // (for example when a model starts quoting raw context). Replace the
+      // streamed text so the visitor never keeps the rejected answer.
+      if (ui && turn.received && typeof payload.message === 'string') {
+        ui.bubble.textContent = payload.message;
+        turn.text = payload.message;
+        scrollToBottom();
+      }
     } else if (eventName === 'done') {
       turn.done = true;
       if (payload.answered === true && payload.mode) applyStatus('ai_active');

@@ -1,6 +1,9 @@
 process.env.NODE_ENV = 'test';
 process.env.DATABASE_URL = 'postgres://test:test@127.0.0.1:5432/test';
 process.env.AUTH_SECRET = 'test-secret-0123456789';
+// The route answers 503 without a configured provider key; the chat service is
+// mocked, so any non-empty value keeps the suite independent of a local .env.
+process.env.LLM_API_KEY = 'test-llm-key';
 process.env.WIDGET_API_RATE_LIMIT = '100';
 process.env.WIDGET_RATE_WINDOW_MS = '60000';
 process.env.ALLOW_MISSING_WIDGET_ORIGIN = 'false';

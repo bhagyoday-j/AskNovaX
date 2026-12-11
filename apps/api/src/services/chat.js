@@ -7,6 +7,7 @@ import {
   NO_ANSWER_MARKER,
 } from './rag.js';
 import { estimateTokens } from './usage.js';
+import { contextLeakProblem } from '../utils/grounding.js';
 import { createSentinelFilter } from '../utils/sentinel.js';
 
 /** Recent turns, oldest first. Human replies stay in context after a handover. */
@@ -62,7 +63,10 @@ export async function generateGroundedAnswer({
   });
   filter.finish();
 
-  const answered = !filter.noAnswer && answer.trim().length > 0;
+  // A model that starts quoting raw context labels or its system rules has
+  // gone off-script; treat the turn as unanswered instead of persisting it.
+  const leak = contextLeakProblem(answer);
+  const answered = !filter.noAnswer && !leak && answer.trim().length > 0;
   const promptEstimate = messages.reduce(
     (total, message) => total + estimateTokens(message.content),
     0
@@ -71,7 +75,7 @@ export async function generateGroundedAnswer({
 
   return {
     answered,
-    answer: answer.trim(),
+    answer: answered ? answer.trim() : '',
     promptTokens: usage?.promptTokens || promptEstimate,
     completionTokens: usage?.completionTokens || completionEstimate,
     usageEstimated: !usage,
