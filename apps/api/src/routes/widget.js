@@ -7,8 +7,10 @@ import { originProblem } from '../middleware/security.js';
 import { generateGroundedAnswer } from '../services/chat.js';
 import {
   createConversation,
+  latestHandoverEvent,
   messageRow,
   recordVisitorMessage,
+  resumeAiHandling,
 } from '../services/conversations.js';
 import { publish, replay, subscribe } from '../services/events.js';
 import { withKeyLock } from '../services/locks.js';
@@ -187,8 +189,31 @@ async function saveAssistantMessage({
   return messageRow(saved.rows[0]);
 }
 
-function streamMode(res, conversationId, status) {
-  const mode = status === 'human_active' || status === 'waiting_for_human' ? 'human' : 'ai';
+const HUMAN_NOTICE_ACTIVE = 'A member of our team will reply here shortly.';
+const HUMAN_NOTICE_REQUESTED =
+  'Thanks, your message has been sent to our team. A teammate will reply here shortly.';
+
+function humanNotice(status) {
+  return status === 'human_active' ? HUMAN_NOTICE_ACTIVE : HUMAN_NOTICE_REQUESTED;
+}
+
+/**
+ * Who owns the next reply. The AI keeps answering a conversation that was
+ * auto-escalated after a knowledge-base miss; it stays quiet only when a human
+ * has taken over or the visitor explicitly asked for a person.
+ */
+async function conversationMode(businessId, conversation) {
+  if (conversation.status === 'ai_active') return 'ai';
+  if (conversation.status !== 'waiting_for_human') return 'human';
+
+  const lastEvent = await latestHandoverEvent({
+    businessId,
+    conversationId: conversation.id,
+  });
+  return lastEvent === 'visitor_requested_human' ? 'human' : 'ai';
+}
+
+function streamMode(res, conversationId, status, mode) {
   sendSse(res, 'mode', {
     conversationId,
     status,
@@ -196,6 +221,24 @@ function streamMode(res, conversationId, status) {
     humanRequested: status === 'waiting_for_human',
   });
   return mode;
+}
+
+/**
+ * Ends a turn that a human owns. A notice token is always sent so the widget
+ * never closes the assistant bubble empty and the visitor knows what happens next.
+ */
+function streamHumanReply(res, { conversationId, visitorId, status, messageId }) {
+  openSse(res);
+  sendSse(res, 'meta', { conversationId, visitorId, mode: 'human' });
+  streamMode(res, conversationId, status, 'human');
+  sendSse(res, 'token', { text: humanNotice(status) });
+  sendSse(res, 'done', {
+    conversationId,
+    answered: false,
+    mode: 'human',
+    messageId,
+  });
+  return res.end();
 }
 
 router.get('/config', configLimiter, async (req, res, next) => {
@@ -352,17 +395,13 @@ router.post('/messages', messageLimiter, async (req, res, next) => {
 
     res.set('Vary', 'Origin');
 
-    if (conversation.status !== 'ai_active') {
-      openSse(res);
-      sendSse(res, 'meta', { conversationId, visitorId });
-      streamMode(res, conversationId, conversation.status);
-      sendSse(res, 'done', {
+    if ((await conversationMode(widget.business_id, conversation)) === 'human') {
+      return streamHumanReply(res, {
         conversationId,
-        answered: false,
-        mode: 'human',
+        visitorId,
+        status: conversation.status,
         messageId: recorded.message.id,
       });
-      return res.end();
     }
 
     if (!config.llm.apiKey) {
@@ -393,17 +432,13 @@ router.post('/messages', messageLimiter, async (req, res, next) => {
       const status = current.rows[0]?.status;
       if (!status) return fail(res, 404, 'Conversation not found.');
 
-      if (status !== 'ai_active') {
-        openSse(res);
-        sendSse(res, 'meta', { conversationId, visitorId });
-        streamMode(res, conversationId, status);
-        sendSse(res, 'done', {
+      if ((await conversationMode(widget.business_id, { id: conversationId, status })) === 'human') {
+        return streamHumanReply(res, {
           conversationId,
-          answered: false,
-          mode: 'human',
+          visitorId,
+          status,
           messageId: recorded.message.id,
         });
-        return res.end();
       }
 
       openSse(res);
@@ -547,6 +582,22 @@ router.post('/messages', messageLimiter, async (req, res, next) => {
           visitorId,
         });
 
+        // The AI could answer after all, so the escalation is over.
+        if (status === 'waiting_for_human') {
+          const resumed = await resumeAiHandling({
+            businessId: widget.business_id,
+            conversationId,
+          });
+          if (resumed) {
+            publish(widget.business_id, 'conversation.updated', {
+              conversationId,
+              status: 'ai_active',
+              mode: 'ai',
+              reason: 'ai_resumed',
+            });
+          }
+        }
+
         finished = true;
         sendSse(res, 'done', {
           conversationId,
@@ -662,11 +713,7 @@ router.get('/events', eventsLimiter, async (req, res, next) => {
     sendSse(res, 'ready', {
       conversationId,
       status: loaded.conversation.status,
-      mode:
-        loaded.conversation.status === 'human_active' ||
-        loaded.conversation.status === 'waiting_for_human'
-          ? 'human'
-          : 'ai',
+      mode: await conversationMode(widget.business_id, loaded.conversation),
     });
 
     for (const item of replay(widget.business_id, lastEventId)) {

@@ -749,8 +749,12 @@
     function attempt(autoRetriesLeft) {
       return requestStream(text, clientMessageId, turn).then(function () {
         if (turn.mode === 'human' && !turn.text) {
-          removePending(turn.ui);
-          turn.ui = null;
+          // Never leave the turn empty: the visitor must always see who replies.
+          if (!turn.ui) turn.ui = addAssistantMessage();
+          turn.ui.bubble.classList.remove('typing');
+          turn.text =
+            'A teammate has been notified and will reply here shortly.';
+          turn.ui.bubble.textContent = turn.text;
           setBusy(false);
           updateHumanUi();
           input.focus();

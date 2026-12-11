@@ -41,6 +41,9 @@ export const config = {
     apiKey: process.env.LLM_API_KEY || '',
     model: process.env.LLM_MODEL || 'gpt-4o-mini',
     timeoutMs: number(process.env.LLM_TIMEOUT_MS, 60000),
+    // Reasoning models spend part of the budget on hidden reasoning; cap the
+    // output high enough that the visible answer is never starved to nothing.
+    maxTokens: number(process.env.LLM_MAX_TOKENS, 1024),
     // Ask OpenAI-compatible providers for token usage on the final stream chunk.
     requestUsage: boolean(process.env.LLM_REQUEST_USAGE, true),
   },

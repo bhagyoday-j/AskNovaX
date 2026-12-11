@@ -28,6 +28,23 @@ function abortError() {
 }
 
 /**
+ * Providers send a delta either as a plain string or as a list of text parts.
+ * Reasoning-only deltas (sent by reasoning models) carry no visible content,
+ * so they resolve to an empty string and are never streamed to the visitor.
+ */
+function deltaText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => {
+      if (typeof part === 'string') return part;
+      if (part && typeof part.text === 'string') return part.text;
+      return '';
+    })
+    .join('');
+}
+
+/**
  * Streams a chat completion from an OpenAI-compatible provider.
  * Calls onToken(text) for each content delta and resolves with token usage
  * when the provider reports it.
@@ -52,6 +69,7 @@ export async function streamChat({ messages, onToken, signal }) {
     stream: true,
     temperature: 0.2,
   };
+  if (config.llm.maxTokens > 0) body.max_tokens = config.llm.maxTokens;
   if (config.llm.requestUsage) body.stream_options = { include_usage: true };
 
   let response;
@@ -100,6 +118,7 @@ export async function streamChat({ messages, onToken, signal }) {
   let buffer = '';
   let usage = null;
   let finished = false;
+  let contentChars = 0;
 
   try {
     while (!finished) {
@@ -136,8 +155,9 @@ export async function streamChat({ messages, onToken, signal }) {
           };
         }
 
-        const delta = parsed.choices?.[0]?.delta?.content;
-        if (typeof delta === 'string' && delta.length > 0) {
+        const delta = deltaText(parsed.choices?.[0]?.delta?.content);
+        if (delta.length > 0) {
+          contentChars += delta.length;
           onToken(delta);
         }
       }
@@ -152,6 +172,15 @@ export async function streamChat({ messages, onToken, signal }) {
   } finally {
     if (finished) reader.cancel().catch(() => {});
     reader.releaseLock();
+  }
+
+  // A reasoning model can burn the whole budget on hidden reasoning and finish
+  // with no visible text. That is an error, not an "I don't know" answer.
+  if (contentChars === 0) {
+    throw new LlmError('LLM provider streamed no content.', {
+      code: 'LLM_EMPTY_CONTENT',
+      userMessage: 'The assistant did not return an answer. Please try again.',
+    });
   }
 
   return { usage };

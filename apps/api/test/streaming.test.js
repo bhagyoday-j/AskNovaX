@@ -186,6 +186,14 @@ test('streams the human mode handshake without invoking the AI', async () => {
     visitorId: 'visitor-human',
     status: 'waiting_for_human',
   });
+  db.state.handoverEvents.push({
+    id: 'handover-1',
+    conversation_id: conversation.id,
+    business_id: widget.business_id,
+    event: 'visitor_requested_human',
+    actor_user_id: null,
+    created_at: new Date().toISOString(),
+  });
 
   const response = await post(
     api.base,
@@ -199,13 +207,53 @@ test('streams the human mode handshake without invoking the AI', async () => {
     headers()
   );
 
-  assert.deepEqual(events(response.frames), ['meta', 'mode', 'done']);
+  assert.deepEqual(events(response.frames), ['meta', 'mode', 'token', 'done']);
   assert.equal(response.frames[1].data.mode, 'human');
   assert.equal(response.frames[1].data.humanRequested, true);
-  assert.equal(response.frames[2].data.answered, false);
-  assert.equal(response.frames[2].data.mode, 'human');
+  assert.match(response.frames[2].data.text, /team/i, 'the visitor is told who will reply');
+  assert.equal(response.frames[3].data.answered, false);
+  assert.equal(response.frames[3].data.mode, 'human');
   assert.equal(chatCalls.length, 0);
   assert.equal(db.state.messages.length, 1, 'only the visitor message is stored');
+});
+
+test('keeps answering with the AI after an automatic handover escalation', async () => {
+  const conversation = db.addConversation({
+    businessId: widget.business_id,
+    visitorId: 'visitor-escalated',
+    status: 'waiting_for_human',
+  });
+  db.state.handoverEvents.push({
+    id: 'handover-1',
+    conversation_id: conversation.id,
+    business_id: widget.business_id,
+    event: 'ai_could_not_answer',
+    actor_user_id: null,
+    created_at: new Date().toISOString(),
+  });
+
+  const response = await post(
+    api.base,
+    '/api/widget/messages',
+    {
+      widgetKey: widget.widget_key,
+      conversationId: conversation.id,
+      message: 'What is your return policy?',
+      visitorId: 'visitor-escalated',
+    },
+    headers()
+  );
+
+  assert.deepEqual(events(response.frames), ['meta', 'sources', 'token', 'token', 'done']);
+  assert.equal(response.frames.at(-1).data.answered, true);
+  assert.equal(chatCalls.length, 1, 'an auto-escalated conversation still gets AI answers');
+  assert.equal(
+    db.state.conversations.get(conversation.id).status,
+    'ai_active',
+    'a successful answer clears the escalation'
+  );
+  const assistant = db.state.messages.find((message) => message.role === 'assistant');
+  assert.equal(assistant.content, 'Hello world');
 });
 
 test('rejects messages longer than the input limit', async () => {

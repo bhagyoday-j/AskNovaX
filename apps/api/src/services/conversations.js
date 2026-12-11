@@ -211,6 +211,34 @@ export async function getConversation(businessId, conversationId) {
   };
 }
 
+/** Most recent handover event, used to tell an explicit request from an escalation. */
+export async function latestHandoverEvent({ businessId, conversationId }) {
+  const { rows } = await query(
+    `SELECT event
+       FROM handover_events
+      WHERE conversation_id = $1 AND business_id = $2
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1`,
+    [conversationId, businessId]
+  );
+  return rows[0]?.event || null;
+}
+
+/**
+ * Hands a conversation back to the AI after it answered a question that had
+ * been escalated. Only touches conversations still waiting for a human, so an
+ * agent takeover is never overwritten.
+ */
+export async function resumeAiHandling({ businessId, conversationId }) {
+  const { rowCount } = await query(
+    `UPDATE conversations
+        SET status = 'ai_active', human_requested_at = NULL, updated_at = now()
+      WHERE id = $1 AND business_id = $2 AND status = 'waiting_for_human'`,
+    [conversationId, businessId]
+  );
+  return rowCount > 0;
+}
+
 export async function createConversation({ businessId, visitorId }) {
   const { rows } = await query(
     `INSERT INTO conversations (business_id, visitor_id, last_message_at)

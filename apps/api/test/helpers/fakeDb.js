@@ -441,6 +441,18 @@ export function createFakeDb(seed = {}) {
       return one(conversation);
     }
 
+    if (/SET status = 'ai_active', human_requested_at = NULL/.test(text)) {
+      const conversation = state.conversations.get(params[0]);
+      if (!conversation || conversation.business_id !== params[1]) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (conversation.status !== 'waiting_for_human') return { rows: [], rowCount: 0 };
+      conversation.status = 'ai_active';
+      conversation.human_requested_at = null;
+      conversation.updated_at = now();
+      return { rows: [], rowCount: 1 };
+    }
+
     if (/SET status = 'ai_active', assigned_user_id = NULL/.test(text)) {
       const conversation = state.conversations.get(params[0]);
       if (!conversation) return rows([]);
@@ -516,6 +528,16 @@ export function createFakeDb(seed = {}) {
             sender_email: memberByUser.get(message.sender_user_id) || null,
           }))
       );
+    }
+
+    if (/SELECT event FROM handover_events/.test(text)) {
+      const latest = state.handoverEvents
+        .filter(
+          (event) => event.conversation_id === params[0] && event.business_id === params[1]
+        )
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+        .at(-1);
+      return one(latest ? { event: latest.event } : null);
     }
 
     if (/FROM handover_events he/.test(text)) {

@@ -34,6 +34,7 @@ services:
       PUBLIC_API_BASE: ${PUBLIC_API_BASE:-http://localhost:3000}
       DASHBOARD_URL: ${DASHBOARD_URL:-http://localhost:3001}
       EMBEDDING_CACHE_DIR: /app/.cache/transformers
+      ALLOW_MISSING_WIDGET_ORIGIN: "true"
     ports:
       - "3000:3000"
     volumes:
